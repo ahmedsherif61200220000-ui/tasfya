@@ -6,6 +6,7 @@ import { h, frag, money, rate, num, dateText, dateTimeText, toast, showError, di
 import { KIND, PAYOUT, CYCLE_STATE, DEPOSIT_STATUS, INST_STATUS, AUDIT_ACTION, ENTITY, errorText } from './texts.js';
 import { parseMoney, parseRate, formatRate, formatMoney } from '/shared/money.js';
 import { addMonths } from '/shared/dates.js';
+import { buildXlsx, XLSX_MIME } from './xlsx.js';
 
 export const session = { user: null, today: null };
 const go = (hash) => { location.hash = hash; };
@@ -529,8 +530,8 @@ export async function reports(root, params, query) {
             h('tr', {}, h('td', {}, 'مبالغ مؤكدة مطلوب استردادها (غير محسوبة)'), h('td', {}, money(H[k].refundsReceivable))),
             h('tr', {}, h('td', {}, 'تصفيات لم تُحدد نتيجتها بعد'), h('td', {}, num(H[k].tasfyaPendingCount))))))),
         h('p', { class: 'small' }, 'أرباح مستحقة غير واجبة الدفع بعد (صرف سنوي): ', money(fc.accruedNotDue))),
-      card('', h('h2', {}, 'تصدير'), h('p', { class: 'small muted' }, 'ملف CSV يفتح في Excel بالعربي. يُسجَّل كل تصدير في سجل التعديلات.'),
-        h('div', { class: 'actions' }, h('button', { onclick: () => exportCsv('ledger') }, 'كل الحركات'), h('button', { onclick: () => exportCsv('investors') }, 'المستثمرون والأرصدة'), h('button', { onclick: () => exportCsv('due') }, 'المستحقات'))),
+      card('', h('h2', {}, 'تصدير'), h('p', { class: 'small muted' }, 'ملف Excel ‏(xlsx) من اليمين لليسار. يُسجَّل كل تصدير في سجل التعديلات.'),
+        h('div', { class: 'actions' }, h('button', { onclick: () => exportXlsx('ledger') }, 'كل الحركات'), h('button', { onclick: () => exportXlsx('investors') }, 'المستثمرون والأرصدة'), h('button', { onclick: () => exportXlsx('due') }, 'المستحقات'))),
     );
   };
   const presetBox = h('div');
@@ -542,25 +543,28 @@ export async function reports(root, params, query) {
   await load();
 }
 
-async function exportCsv(what) {
+async function exportXlsx(what) {
   try {
     await api.post('/api/export-log', { what });
-    // blocks spreadsheet formula injection in text cells; plain numbers (also negative) stay numbers
-    const csvCell = (v) => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
-    const E = (p) => formatMoney(BigInt(p ?? 0)).replace(/,/g, '');
-    let rows;
+    // amounts as exact decimal text taken from BigInt piasters, written as numeric cells
+    const E = (p) => ({ money: formatMoney(BigInt(p ?? 0)).replace(/,/g, '') });
+    const I = (n) => (n == null || n === '' ? '' : { int: n });
+    let rows, title;
     if (what === 'ledger') {
       const r = await api.get('/api/cash');
-      rows = [['رقم الإيصال', 'التاريخ', 'النوع', 'المستثمر', 'المبلغ', 'الأثر على النقدية', 'الرصيد', 'ملغاة', 'ملاحظة'], ...r.entries.map((e) => [e.receipt_no, e.business_date, KIND[e.kind] + (e.kind === 'REVERSAL' ? ` (${KIND[e.orig_kind]})` : ''), e.investor_name ?? '', E(e.amount), E(e.signed), E(e.balance), e.reversed ? 'نعم' : '', e.note ?? ''])];
+      title = 'الحركات';
+      rows = [['رقم الإيصال', 'التاريخ', 'النوع', 'المستثمر', 'المبلغ', 'الأثر على النقدية', 'الرصيد', 'ملغاة', 'ملاحظة'], ...r.entries.map((e) => [I(e.receipt_no), e.business_date, KIND[e.kind] + (e.kind === 'REVERSAL' ? ` (${KIND[e.orig_kind]})` : ''), e.investor_name ?? '', E(e.amount), E(e.signed), E(e.balance), e.reversed ? 'نعم' : '', e.note ?? ''])];
     } else if (what === 'investors') {
       const r = await api.get('/api/investors?status=all');
+      title = 'المستثمرون';
       rows = [['الاسم', 'الهاتف', 'رأس المال النشط', 'الربح الشهري', 'متأخر', 'مستحق له', 'مطلوب منه', 'مؤرشف'], ...r.investors.map((i) => [i.name, i.phone ?? '', E(i.totals.activePrincipal), E(i.totals.monthlyProfit), E(i.totals.dueNow), E(i.totals.owedToInvestor), E(i.totals.owedByInvestor), i.archived_at ? 'نعم' : ''])];
     } else {
       const r = await api.get('/api/due');
-      rows = [['المستثمر', 'الهاتف', 'النوع', 'الدورة', 'القسط', 'تاريخ الاستحقاق', 'المبلغ'], ...r.items.filter((i) => i.category !== 'TASFYA_PENDING').map((i) => [i.investorName, i.phone ?? '', KIND[i.kind], i.cycleNo ?? '', i.installmentNo ?? '', i.dueDate, E(i.amount)])];
+      title = 'المستحقات';
+      rows = [['المستثمر', 'الهاتف', 'النوع', 'الدورة', 'القسط', 'تاريخ الاستحقاق', 'المبلغ'], ...r.items.filter((i) => i.category !== 'TASFYA_PENDING').map((i) => [i.investorName, i.phone ?? '', KIND[i.kind], I(i.cycleNo), I(i.installmentNo), i.dueDate, E(i.amount)])];
     }
-    const blob = new Blob(['﻿' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
-    const a = h('a', { href: URL.createObjectURL(blob), download: `${what}-${session.today}.csv` });
+    const blob = new Blob([buildXlsx(title, rows)], { type: XLSX_MIME });
+    const a = h('a', { href: URL.createObjectURL(blob), download: `${what}-${session.today}.xlsx` });
     document.body.append(a); a.click(); a.remove();
   } catch (e) { showError(e); }
 }
