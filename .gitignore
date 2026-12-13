@@ -9,3 +9,4 @@ data-demo/
 .env*
 !.env.demo
 node_modules/
+*.tar.gz

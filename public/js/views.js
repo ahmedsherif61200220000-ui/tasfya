@@ -15,6 +15,7 @@ const card = (cls, ...c) => h('div', { class: 'card ' + cls }, ...c);
 const isAdmin = () => session.user?.role === 'admin';
 const back = (hash, label = 'رجوع') => h('a', { href: hash ?? '#/', class: 'no-print', onclick: hash ? null : (e) => { e.preventDefault(); history.back(); } }, '→ ', label);
 const METHODS = [['نقدي', 'نقدي'], ['تحويل بنكي', 'تحويل بنكي'], ['محفظة إلكترونية', 'محفظة إلكترونية'], ['شيك', 'شيك'], ['أخرى', 'أخرى']];
+const OFFSITE_ERRORS = { STALE: 'آخر رفع ناجح أقدم من يوم', NEVER_RAN: 'لم يتم أي رفع بعد', 'not configured': 'مفاتيح Backblaze لم تُكتب بعد في offsite.env', 'upload error': 'خطأ أثناء الرفع (الإنترنت أو المفاتيح)', 'remote copy incomplete': 'النسخة على Backblaze غير مكتملة' };
 const select = (opts, value) => h('select', {}, opts.map(([v, l]) => h('option', { value: v, selected: v === value }, l)));
 
 // ======================================================================== Home
@@ -25,6 +26,7 @@ export async function home(root) {
   const alerts = [];
   if (BigInt(d.overdue.amount) > 0n) alerts.push(card('alert', h('div', { class: 'row' }, h('strong', {}, `مدفوعات متأخرة (${d.overdue.count})`), money(d.overdue.amount)), h('div', { class: 'actions' }, h('button', { class: 'small', onclick: () => go('#/payments') }, 'عرض ودفع'))));
   if (d.tasfyaAwaiting > 0) alerts.push(card('warn', h('div', { class: 'row' }, h('strong', {}, 'تصفيات انتهت مدتها وتنتظر إدخال قيمة العمل'), num(d.tasfyaAwaiting)), h('div', { class: 'actions' }, h('button', { class: 'small', onclick: () => go('#/tasfya') }, 'فتح التصفية'))));
+  if (b?.offsiteSync && !b.offsiteSync.ok) alerts.push(card('warn', h('strong', {}, '⚠ النسخة الخارجية (خارج الخادم) لم تُرفع منذ أكثر من يوم'), h('p', { class: 'small' }, 'النسخ على الخادم نفسه سليمة، لكن لو ضاع الخادم لن تكون هناك نسخة حديثة. راجع الإعدادات ← النسخ الاحتياطي.')));
   if (b && !b.healthy) alerts.push(card('alert', h('strong', {}, '⚠ النسخ الاحتياطي غير سليم'), h('p', {}, b.lastSuccess ? `آخر نسخة ناجحة ومُتحقق منها: ${dateTimeText(b.lastSuccess.at)}` : 'لا توجد نسخة احتياطية ناجحة بعد.'), b.lastFailure ? h('p', { class: 'small' }, `آخر فشل: ${dateTimeText(b.lastFailure.at)}`) : null));
   put(root, 
     h('h1', {}, 'الرئيسية'),
@@ -635,7 +637,7 @@ export async function settings(root) {
     card(b?.healthy ? 'good' : 'alert',
       h('p', {}, b?.lastSuccess ? ['آخر نسخة ناجحة ومتحقق منها: ', h('strong', {}, dateTimeText(b.lastSuccess.at))] : 'لا توجد نسخة ناجحة بعد.'),
       b?.lastFailure ? h('p', { class: 'small' }, 'آخر فشل: ', dateTimeText(b.lastFailure.at), ' — ', b.lastFailure.error) : null,
-      h('p', { class: 'small' }, b?.offsiteConfigured ? (b.lastSuccess?.offsite === 'ok' ? 'النسخة الخارجية المستقلة: ✓' : 'النسخة الخارجية المستقلة: ⚠ ' + (b.lastSuccess?.offsite ?? 'غير معروفة')) : '⚠ لم يتم إعداد نسخة خارجية مستقلة على الخادم بعد.'),
+      h('p', { class: 'small' }, b?.offsiteSync ? (b.offsiteSync.ok ? `النسخة الخارجية المستقلة: ✓ (آخر رفع ${dateTimeText(b.offsiteSync.at)})` : '⚠ النسخة الخارجية المستقلة لم تُرفع' + (b.offsiteSync.at ? ` منذ ${dateTimeText(b.offsiteSync.at)}` : '') + ` — ${OFFSITE_ERRORS[b.offsiteSync.error] ?? b.offsiteSync.error}`) : b?.offsiteConfigured ? (b.lastSuccess?.offsite === 'ok' ? 'النسخة الخارجية المستقلة: ✓' : 'النسخة الخارجية المستقلة: ⚠ ' + (b.lastSuccess?.offsite ?? 'غير معروفة')) : '⚠ لم يتم إعداد نسخة خارجية مستقلة على الخادم بعد.'),
       isAdmin() ? h('button', { class: 'small', onclick: async (ev) => { ev.target.disabled = true; try { const r = await api.post('/api/backup', {}); toast(r.result.error ? 'فشل النسخ: ' + r.result.error : 'تمت النسخة والتحقق منها ✓'); } catch (e) { showError(e); } refresh(); } }, 'نسخة احتياطية الآن') : null),
     h('h2', {}, 'الأجهزة والجلسات'),
     card('', h('p', { class: 'small muted' }, 'إذا فُقد هاتف، ألغِ جلسته فوراً من هنا (من الهاتف الآخر).'),
@@ -651,7 +653,7 @@ export async function settings(root) {
     card('', displaySettings(st.settings, refresh)),
     h('div', { class: 'actions' },
       h('button', { onclick: async () => { try { await api.post('/api/auth/logout', {}); } catch {} await store.wipe(); location.reload(); } }, 'تسجيل الخروج من هذا الجهاز')),
-    h('p', { class: 'small muted' }, 'الإصدار 0.1.0'));
+    h('p', { class: 'small muted' }, 'الإصدار 0.5.0'));
 }
 function displaySettings(s, refresh) {
   const currency = h('input', { value: s.currency ?? 'ج.م', maxlength: 8 });

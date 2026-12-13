@@ -5,7 +5,7 @@ import path from 'node:path';
 import { loadConfig, loadKeys } from './config.js';
 import { openDb, migrate, SCHEMA_VERSION } from './db.js';
 import { createApp } from './app.js';
-import { createBackup, readState } from './backup.js';
+import { createBackup, readState, readOffsiteSync } from './backup.js';
 import { fileAnchor } from './anchor.js';
 import { todayIn } from '../shared/dates.js';
 
@@ -44,7 +44,7 @@ async function runBackup(reason, userId = 'system') {
 const backupStatus = () => {
   const s = readState(cfg.backupDir);
   const ageH = s.lastSuccess ? (Date.now() - new Date(s.lastSuccess.at)) / 36e5 : null;
-  return { ...s, ageHours: ageH, healthy: ageH !== null && ageH < 26 && !(s.lastFailure && new Date(s.lastFailure.at) > new Date(s.lastSuccess.at)), offsiteConfigured: !!cfg.offsiteDir };
+  return { ...s, ageHours: ageH, healthy: ageH !== null && ageH < 26 && !(s.lastFailure && new Date(s.lastFailure.at) > new Date(s.lastSuccess.at)), offsiteConfigured: !!cfg.offsiteDir || cfg.offsiteSync, offsiteSync: cfg.offsiteSync ? readOffsiteSync(cfg.backupDir) : null };
 };
 
 let debounce = null;

@@ -4,9 +4,11 @@
 
 | المكون | الإصدار | المصدر | الترخيص | الاستخدام |
 |---|---|---|---|---|
-| Node.js | 26 LTS ("Lithium")، مختبر على 26.13.0؛ الموصى به للإنتاج 26.15.0 | nodejs.org (مثبت رسمي موقّع) | MIT | الخادم كله |
+| Node.js | 26 LTS ("Lithium")، مختبر على 26.13.0؛ **الخادم: 26.15.0** (تحديث أمني) | nodejs.org، البصمة SHA-256 مثبتة داخل `deploy/install.sh` | MIT | الخادم كله |
 | SQLite (داخل Node) | 3.54.0 مع Node 26.15.0 | مدمج | Public Domain | قاعدة البيانات |
 | OpenSSL (داخل Node) | مدمج | مدمج | Apache-2.0 | scrypt، AES-GCM، HMAC، HKDF |
+| Caddy (على الخادم) | نسخة Ubuntu 24.04 | أرشيف Ubuntu الموقّع (universe) | Apache-2.0 | HTTPS وشهادة Let's Encrypt تلقائياً |
+| rclone (على الخادم) | نسخة Ubuntu 24.04 | أرشيف Ubuntu الموقّع (universe) | MIT | رفع النسخ المشفرة إلى B2 |
 | حزم npm | **لا شيء** | — | — | `package.json` بدون dependencies |
 | مكتبات المتصفح | **لا شيء** | — | — | WebCrypto، IndexedDB، Service Worker مدمجة في المتصفح |
 
@@ -29,4 +31,4 @@
 
 ## الفحص الآلي
 
-`npm test` (85 اختباراً حالياً). مقترح لـCI عند وجود مستودع Git بعيد: تشغيل `npm test` على كل commit + تنبيه بإصدارات Node الأمنية.
+`npm test` (87 اختباراً حالياً). مقترح لـCI عند وجود مستودع Git بعيد: تشغيل `npm test` على كل commit + تنبيه بإصدارات Node الأمنية.

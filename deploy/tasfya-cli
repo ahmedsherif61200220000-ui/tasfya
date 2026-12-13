@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the administration CLI as the service user with the server's configuration.
+#   tasfya-cli init | add-user <username> <name> | backup | integrity | restore <file> | ...
+exec sudo -u tasfya sh -c 'set -a; . /etc/tasfya/tasfya.env; set +a; cd /opt/tasfya/app && exec /opt/node/bin/node server/cli.js "$@"' tasfya-cli "$@"

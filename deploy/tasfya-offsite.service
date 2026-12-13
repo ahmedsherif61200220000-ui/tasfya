@@ -1,0 +1,18 @@
+# Copies the encrypted, verified backups to Backblaze B2. Never deletes or overwrites anything there.
+[Unit]
+Description=Tasfya off-site backup copy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tasfya
+Group=tasfya
+EnvironmentFile=/etc/tasfya/offsite.env
+ExecStart=/usr/local/bin/tasfya-offsite-sync
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/tasfya/backups

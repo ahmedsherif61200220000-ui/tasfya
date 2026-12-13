@@ -167,3 +167,13 @@ export async function restoreBackup({ file, keys, dbPath, dir, allowOlder = fals
   writeAtomic(dbPath, plain);
   return { ...v.header, movedAside };
 }
+
+/** State written by the separate off-site upload job (deploy/offsite-sync.sh). Older than 26 h = not OK. */
+export function readOffsiteSync(dir, now = new Date()) {
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, 'offsite-state.json'), 'utf8'));
+    const at = new Date(s.at); if (Number.isNaN(at.getTime())) throw new Error();
+    const stale = (now - at) / 36e5 >= 26;
+    return { ok: s.ok === true && !stale, at: at.toISOString(), error: s.ok !== true ? String(s.error ?? 'FAILED').slice(0, 80) : stale ? 'STALE' : null };
+  } catch { return { ok: false, at: null, error: 'NEVER_RAN' }; }
+}

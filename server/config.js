@@ -12,6 +12,7 @@ export function loadConfig(env = process.env) {
     keyFile: env.MASTER_KEY_FILE ? path.resolve(env.MASTER_KEY_FILE) : path.join(dataDir, 'master.key'),
     backupDir: path.resolve(env.BACKUP_DIR ?? path.join(dataDir, 'backups')),
     offsiteDir: env.OFFSITE_BACKUP_DIR ? path.resolve(env.OFFSITE_BACKUP_DIR) : null,
+    offsiteSync: env.OFFSITE_SYNC === '1', // a separate job (deploy/offsite-sync.sh) uploads the backups and writes offsite-state.json
     host: env.HOST ?? '127.0.0.1', // behind a TLS reverse proxy / tunnel; never 0.0.0.0 without TLS in front
     port: Number(env.PORT ?? 8080),
     secureCookies: env.SECURE_COOKIES === '1',
