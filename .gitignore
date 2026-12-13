@@ -1,0 +1,11 @@
+# real and demo data, keys and backups never go to git
+data/
+data-demo/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.tsfy
+.env*
+!.env.demo
+node_modules/
