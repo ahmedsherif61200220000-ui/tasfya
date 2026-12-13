@@ -1,0 +1,173 @@
+// Excel import rules, shared by the phone (preview) and the server (which re-validates everything itself).
+// One sheet row = one deposit. The date is the START OF THE CURRENT CYCLE: older history stays outside the system
+// (D-15), so an imported deposit never needs past Tasfya closures.
+import { normalizeDigits, parseMoney, parseRate } from './money.js';
+import { isValidDate, addMonths, compareDates, fmt } from './dates.js';
+import { validateDepositTerms, buildCycle, cycleInstallments, PAYOUT } from './accounting.js';
+
+export const MAX_IMPORT_ROWS = 500;
+
+/** Columns of the template, in order, with the header words that identify each one (any order is accepted). */
+export const IMPORT_COLUMNS = [
+  { key: 'name', title: 'الاسم', required: true, match: ['اسم', 'name'] },
+  { key: 'phone', title: 'الهاتف', match: ['هاتف', 'موبايل', 'محمول', 'جوال', 'phone', 'mobile'] },
+  { key: 'investorNotes', title: 'ملاحظات المستثمر', match: ['ملاحظاتالمستثمر'] },
+  { key: 'amount', title: 'المبلغ', required: true, match: ['مبلغ', 'راسالمال', 'amount', 'principal'] },
+  { key: 'rate', title: 'النسبة الشهرية %', required: true, match: ['نسبه', 'rate'] },
+  { key: 'startDate', title: 'تاريخ بداية الدورة الحالية', required: true, match: ['تاريخ', 'date'] },
+  { key: 'payout', title: 'الصرف (شهري/سنوي)', required: true, match: ['صرف', 'payout'] },
+  { key: 'tasfya', title: 'التصفية (6/12)', required: true, match: ['تصفيه', 'tasfya'] },
+  { key: 'paid', title: 'أقساط مدفوعة من الدورة الحالية', match: ['مدفوع', 'paid'] },
+  { key: 'depositNote', title: 'ملاحظة الإيداع', match: ['ملاحظهالايداع', 'ملاحظه', 'note'] },
+];
+
+const normHeader = (s) => String(s ?? '').toLowerCase()
+  .replace(/[ً-ٰٟ]/g, '') // harakat
+  .replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/^ال/, '')
+  .replace(/[\s_\-()/%٪.:]/g, '');
+
+/** Map header cells to column keys. More specific matches win (e.g. "ملاحظات المستثمر" before "ملاحظة"). */
+export function mapHeader(headerRow) {
+  const map = {}; const used = new Set();
+  const specificity = (c) => Math.max(...c.match.map((m) => m.length));
+  for (const col of [...IMPORT_COLUMNS].sort((a, b) => specificity(b) - specificity(a))) {
+    const idx = headerRow.findIndex((h, i) => !used.has(i) && col.match.some((m) => normHeader(h).includes(m)));
+    if (idx >= 0) { map[col.key] = idx; used.add(idx); }
+  }
+  const missing = IMPORT_COLUMNS.filter((c) => c.required && map[c.key] === undefined).map((c) => c.title);
+  return { map, missing };
+}
+
+/** Turn a sheet (array of rows of strings) into raw import rows. The first non-empty row is the header. */
+export function sheetToRows(matrix) {
+  const start = matrix.findIndex((r) => r.some((c) => String(c ?? '').trim() !== ''));
+  if (start < 0) return { rows: [], missing: IMPORT_COLUMNS.filter((c) => c.required).map((c) => c.title) };
+  const { map, missing } = mapHeader(matrix[start]);
+  const rows = [];
+  for (let i = start + 1; i < matrix.length; i++) {
+    const r = matrix[i];
+    if (!r.some((c) => String(c ?? '').trim() !== '')) continue; // blank lines are skipped
+    const raw = { rowNo: i + 1 };
+    for (const [k, idx] of Object.entries(map)) raw[k] = String(r[idx] ?? '').trim();
+    rows.push(raw);
+  }
+  return { rows, missing };
+}
+
+/** Excel stores numbers as binary doubles ("1.6000000000000001"); reduce to the decimals that can be meant. */
+function cleanNumber(s, decimals) {
+  if (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(s) && (/e/i.test(s) || (s.split('.')[1] ?? '').length > decimals)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || Math.abs(n) >= 1e15) return s;
+    return n.toFixed(decimals).replace(/\.?0+$/, '');
+  }
+  return s;
+}
+
+/** Excel date serial (1900 system) -> ISO date. 45658 -> 2025-01-01. */
+export function excelSerialToDate(n) {
+  const ms = Math.round((Number(n) - 25569) * 864e5);
+  const d = new Date(ms);
+  return fmt({ y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate() });
+}
+
+/** Accepts 2026-01-15, 2026/1/15, 15/01/2026, 15-1-2026, Arabic digits, or an Excel serial number. */
+export function parseImportDate(input) {
+  const s = normalizeDigits(input);
+  if (/^\d{5}(\.\d+)?$/.test(s)) { const n = Number(s); if (n > 36000 && n < 80000) return excelSerialToDate(Math.floor(n)); }
+  let m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(s);
+  if (m) return check(m[1], m[2], m[3]);
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(s); // day first (Egyptian usage)
+  if (m) return check(m[3], m[2], m[1]);
+  return null;
+  function check(y, mo, d) { const iso = `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`; return isValidDate(iso) ? iso : null; }
+}
+
+/** Same normalisation as the server's investor phone field. */
+export function normalizePhone(p) {
+  if (p == null || String(p).trim() === '') return null;
+  const s = normalizeDigits(p).replace(/[\-()]/g, '');
+  return /^\+?\d{6,15}$/.test(s) ? s : undefined; // undefined = invalid
+}
+
+const PAYOUT_WORDS = { monthly: ['شهري', 'شهريا', 'شهرى', 'monthly', 'm'], annual: ['سنوي', 'سنويا', 'سنوى', 'annual', 'yearly', 'y'] };
+
+/**
+ * Validate and normalise one raw row. Returns { value, errors[] }; value is null when there are errors.
+ * `today` is the server's business date (the phone passes the date the server gave it).
+ */
+export function normalizeImportRow(raw, today) {
+  const errors = [];
+  const err = (field, code) => errors.push({ field, code });
+  const name = String(raw.name ?? '').trim();
+  if (name.length < 2 || name.length > 120) err('name', 'INVALID_NAME');
+  let phone = normalizePhone(raw.phone);
+  if (phone && /^1\d{9}$/.test(phone)) phone = '0' + phone; // Egyptian mobile stored as a number in Excel loses its leading 0
+  if (phone === undefined) err('phone', 'INVALID_PHONE');
+  const investorNotes = String(raw.investorNotes ?? '').trim() || null;
+  if (investorNotes && investorNotes.length > 2000) err('investorNotes', 'INVALID_NOTES');
+  const depositNote = String(raw.depositNote ?? '').trim() || null;
+  if (depositNote && depositNote.length > 500) err('depositNote', 'INVALID_NOTE');
+
+  let principal = null;
+  try { principal = parseMoney(cleanNumber(normalizeDigits(raw.amount ?? ''), 2)); if (principal <= 0n) throw new Error(); } catch { err('amount', 'INVALID_AMOUNT'); }
+  let ratePpm = null;
+  const rateText = cleanNumber(normalizeDigits(raw.rate ?? '').replace(/[%٪]/g, ''), 4);
+  try {
+    ratePpm = parseRate(rateText);
+    // a cell formatted as "%" in Excel holds 0.016 for 1.6%: refuse rather than guess
+    if (ratePpm < 1000n) { ratePpm = null; err('rate', 'RATE_LOOKS_LIKE_FRACTION'); }
+  } catch (e) { err('rate', e.code === 'RATE_USE_DOT' ? 'RATE_USE_DOT' : 'INVALID_RATE'); }
+
+  const startDate = parseImportDate(raw.startDate ?? '');
+  if (!startDate) err('startDate', 'INVALID_DATE');
+  const pw = normHeader(raw.payout);
+  const payout = PAYOUT_WORDS.monthly.some((w) => normHeader(w) === pw) ? PAYOUT.MONTHLY : PAYOUT_WORDS.annual.some((w) => normHeader(w) === pw) ? PAYOUT.ANNUAL : null;
+  if (!payout) err('payout', 'INVALID_PAYOUT');
+  const tasfyaMonths = Number(normalizeDigits(raw.tasfya ?? '').replace(/[^\d]/g, ''));
+  if (![6, 12].includes(tasfyaMonths)) err('tasfya', 'INVALID_TASFYA_PERIOD');
+  const paidText = normalizeDigits(raw.paid ?? '');
+  const paid = paidText === '' ? 0 : /^\d{1,2}$/.test(paidText) ? Number(paidText) : NaN;
+  if (Number.isNaN(paid)) err('paid', 'INVALID_PAID_COUNT');
+
+  let installments = [], dueNow = [];
+  if (!errors.length) {
+    // the date must be the start of the cycle that is running today
+    if (compareDates(startDate, today) > 0) err('startDate', 'IMPORT_DATE_IN_FUTURE');
+    else if (compareDates(addMonths(startDate, tasfyaMonths), today) <= 0) err('startDate', 'IMPORT_CYCLE_ALREADY_ENDED');
+    else {
+      const deposit = { principal, ratePpm, startDate, payout, tasfyaMonths };
+      try { validateDepositTerms(deposit); } catch (e) { err('amount', e.code); }
+      const cycle = buildCycle(deposit, null);
+      installments = cycleInstallments(cycle, deposit);
+      dueNow = installments.filter((i) => compareDates(i.dueDate, today) <= 0);
+      if (paid > dueNow.length) err('paid', 'PAID_MORE_THAN_DUE');
+    }
+  }
+  if (errors.length) return { value: null, errors };
+  return {
+    errors,
+    value: {
+      rowNo: Number.isSafeInteger(raw.rowNo) ? raw.rowNo : null,
+      name, phone, investorNotes, principal, ratePpm, startDate, payout, tasfyaMonths, paid, depositNote,
+      paidInstallments: dueNow.slice(0, paid),
+      overdueInstallments: dueNow.slice(paid),
+    },
+  };
+}
+
+/**
+ * Group valid rows into investors: by phone when there is one, otherwise by exact name.
+ * Rows sharing a phone must carry the same name.
+ */
+export function groupImportRows(values) {
+  const groups = new Map(); const errors = [];
+  for (const v of values) {
+    const key = v.phone ? 'phone:' + v.phone : 'name:' + v.name.replace(/\s+/g, ' ');
+    const g = groups.get(key);
+    if (!g) groups.set(key, { key, name: v.name, phone: v.phone, investorNotes: v.investorNotes, rows: [v] });
+    else if (g.name.replace(/\s+/g, ' ') !== v.name.replace(/\s+/g, ' ')) errors.push({ rowNo: v.rowNo, field: 'name', code: 'SAME_PHONE_OTHER_NAME' });
+    else g.rows.push(v);
+  }
+  return { groups: [...groups.values()], errors };
+}

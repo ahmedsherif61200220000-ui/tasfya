@@ -66,7 +66,7 @@ export async function investors(root, params, query) {
   const chipBox = h('div');
   const renderChips = () => chipBox.replaceChildren(chips([['active', 'النشطون'], ['archived', 'المؤرشفون'], ['all', 'الكل']], status, (v) => { status = v; renderChips(); load(); }));
   renderChips();
-  put(root, h('div', { class: 'row' }, h('h1', {}, 'المستثمرون'), isAdmin() ? h('button', { class: 'primary small', onclick: () => newInvestorDialog() }, '+ جديد') : null), search, chipBox, card('', list));
+  put(root, h('div', { class: 'row' }, h('h1', {}, 'المستثمرون'), isAdmin() ? h('div', { class: 'actions' }, h('button', { class: 'small', onclick: () => go('#/import') }, 'استيراد Excel'), h('button', { class: 'primary small', onclick: () => newInvestorDialog() }, '+ جديد')) : null), search, chipBox, card('', list));
   await load();
 }
 
@@ -532,6 +532,7 @@ export async function reports(root, params, query) {
         h('p', { class: 'small' }, 'أرباح مستحقة غير واجبة الدفع بعد (صرف سنوي): ', money(fc.accruedNotDue))),
       card('', h('h2', {}, 'تصدير'), h('p', { class: 'small muted' }, 'ملف Excel ‏(xlsx) من اليمين لليسار. يُسجَّل كل تصدير في سجل التعديلات.'),
         h('div', { class: 'actions' }, h('button', { onclick: () => exportXlsx('ledger') }, 'كل الحركات'), h('button', { onclick: () => exportXlsx('investors') }, 'المستثمرون والأرصدة'), h('button', { onclick: () => exportXlsx('due') }, 'المستحقات'))),
+      isAdmin() ? card('', h('h2', {}, 'استيراد'), h('p', { class: 'small muted' }, 'إدخال المستثمرين والإيداعات الحالية من ملف Excel، مع معاينة قبل الحفظ.'), h('div', { class: 'actions' }, h('button', { onclick: () => go('#/import') }, 'استيراد من Excel'))) : null,
     );
   };
   const presetBox = h('div');

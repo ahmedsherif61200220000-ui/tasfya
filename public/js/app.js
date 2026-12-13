@@ -2,6 +2,7 @@
 import * as api from './api.js';
 import * as store from './store.js';
 import * as V from './views.js';
+import { importScreen } from './import-view.js';
 import { h, toast, showError, field, prefs, dateTimeText } from './ui.js';
 import { errorText } from './texts.js';
 
@@ -16,6 +17,7 @@ const TABS = [['#/', '🏠', 'الرئيسية'], ['#/investors', '👥', 'ال�
 const ROUTES = [
   [/^\/$/, V.home], [/^\/investors$/, V.investors], [/^\/investor\/([\w-]+)$/, V.investor], [/^\/payments$/, V.payments],
   [/^\/tasfya$/, V.tasfya], [/^\/reports$/, V.reports], [/^\/settings$/, V.settings], [/^\/cash$/, V.cash], [/^\/audit$/, V.audit],
+  [/^\/import$/, (root, p, q) => importScreen(root, p, q, V.session.today)],
   [/^\/receipt\/(\d+)$/, V.receipt], [/^\/statement\/([\w-]+)$/, V.statement], [/^\/closure\/([\w-]*)\/([\w-]+)\/(\d+)$/, V.closureSummary],
 ];
 

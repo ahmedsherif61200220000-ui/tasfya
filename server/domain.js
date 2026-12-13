@@ -1,7 +1,8 @@
 // Business operations. Every exported mutating function must run inside db.tx() (the HTTP layer does it),
 // so each operation is atomic and the two admins' writes are serialised.
-import { randomId } from './crypto.js';
-import { appendAudit, currentFingerprint } from './audit.js';
+import { randomId, sha256 } from './crypto.js';
+import { normalizeImportRow, groupImportRows, MAX_IMPORT_ROWS } from '../shared/import.js';
+import { appendAudit, currentFingerprint, canonical } from './audit.js';
 import { MAX_AMOUNT } from '../shared/money.js';
 import { isValidDate, compareDates, addMonths, addDays, todayIn } from '../shared/dates.js';
 import {
@@ -549,4 +550,69 @@ export function investorLedger(ctx, investorId) {
   const rows = ctx.q.all('SELECT l.*, y.no AS cycle_no, o.kind AS orig_kind, u.display_name AS by_name FROM ledger l LEFT JOIN cycles y ON y.id = l.cycle_id LEFT JOIN ledger o ON o.id = l.reversal_of LEFT JOIN users u ON u.id = l.created_by WHERE l.investor_id = ? ORDER BY l.business_date, l.receipt_no', investorId);
   const reversed = new Set(rows.filter((r) => r.reversal_of).map((r) => r.reversal_of));
   return rows.map((r) => ({ ...r, reversed: reversed.has(r.id) }));
+}
+
+// ---------------------------------------------------------------- Excel import (D-15)
+/**
+ * Import investors and deposits from sheet rows. Everything is re-validated here (the phone's preview is only a
+ * convenience) and executed in the caller's single transaction: either every row is imported or none.
+ * `expectedDigest` is the plan the admin confirmed; if the data changed meanwhile (e.g. the other admin added an
+ * investor with the same phone), the import is refused and must be previewed again.
+ * The import never changes the cash register: imported capital was received (and put to work) before the system,
+ * and imported paid installments were paid before it, so one balancing entry cancels their net effect.
+ */
+export function importRows(ctx, { rows, fileName, expectedDigest, requireDigest }) {
+  if (!Array.isArray(rows) || rows.length === 0) fail('IMPORT_EMPTY');
+  if (rows.length > MAX_IMPORT_ROWS) fail('IMPORT_TOO_MANY', 400, { max: MAX_IMPORT_ROWS });
+  const errors = [], values = [];
+  rows.forEach((raw, i) => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) { errors.push({ rowNo: i + 2, field: null, code: 'INVALID_ROW' }); return; }
+    const clean = Object.fromEntries(['name', 'phone', 'investorNotes', 'amount', 'rate', 'startDate', 'payout', 'tasfya', 'paid', 'depositNote']
+      .map((k) => [k, raw[k] == null ? '' : String(raw[k]).slice(0, 2000)]));
+    clean.rowNo = Number.isSafeInteger(raw.rowNo) && raw.rowNo > 0 && raw.rowNo < 1e6 ? raw.rowNo : i + 2;
+    const r = normalizeImportRow(clean, ctx.today);
+    for (const e of r.errors) errors.push({ rowNo: clean.rowNo, ...e });
+    if (r.value) values.push(r.value);
+  });
+  const grouped = groupImportRows(values);
+  errors.push(...grouped.errors);
+  if (errors.length) fail('IMPORT_INVALID', 400, { errors: errors.slice(0, 300), count: errors.length });
+
+  // match existing active investors: by phone, otherwise by exact name when it is unambiguous
+  const active = ctx.q.all('SELECT id, name, phone FROM investors WHERE archived_at IS NULL');
+  const norm = (s) => String(s).trim().replace(/\s+/g, ' ');
+  for (const g of grouped.groups) {
+    const m = g.phone ? active.filter((a) => a.phone === g.phone) : active.filter((a) => norm(a.name) === norm(g.name) && !a.phone);
+    g.match = m.length === 1 ? { id: m[0].id, name: m[0].name } : null;
+    if (g.phone && g.match && norm(g.match.name) !== norm(g.name)) g.nameDiffers = true; // shown in the preview
+    if (!g.match) g.sameNameExists = active.some((a) => norm(a.name) === norm(g.name)); // a new investor with a name already in use
+  }
+  const plan = grouped.groups.map((g) => ({ key: g.key, match: g.match?.id ?? null, name: g.name,
+    deposits: g.rows.map((v) => [v.principal, v.ratePpm, v.startDate, v.payout, v.tasfyaMonths, v.paid, v.depositNote]) }));
+  const digest = sha256(canonical({ today: ctx.today, plan })).slice(0, 32);
+  if (requireDigest && expectedDigest !== digest) fail('IMPORT_PLAN_CHANGED', 409, { digest });
+
+  const sum = { investorsNew: 0, investorsExisting: 0, deposits: 0, capital: 0n, monthlyProfit: 0n, paidCount: 0, paidAmount: 0n, overdueCount: 0, overdueAmount: 0n };
+  const preview = [];
+  for (const g of grouped.groups) {
+    let investorId = g.match?.id;
+    const at = (rowNo, fn) => { try { return fn(); } catch (e) { if (e instanceof AppError) fail('IMPORT_ROW_FAILED', 409, { rowNo, code: e.code }); throw e; } };
+    if (investorId) sum.investorsExisting++;
+    else { investorId = at(g.rows[0].rowNo, () => createInvestor(ctx, { name: g.name, phone: g.phone, notes: g.investorNotes })).id; sum.investorsNew++; }
+    for (const v of g.rows) {
+      const dep = at(v.rowNo, () => createDeposit(ctx, { investorId, principal: v.principal, ratePpm: v.ratePpm, startDate: v.startDate, payout: v.payout, tasfyaMonths: v.tasfyaMonths, note: v.depositNote ?? 'مستورد من Excel' }));
+      for (const inst of v.paidInstallments) {
+        at(v.rowNo, () => recordPayments(ctx, { items: [{ kind: 'PROFIT', depositId: dep.deposit.id, cycleNo: 1, installmentNo: inst.no, amount: inst.amount }], businessDate: inst.dueDate, note: 'مستورد: دُفع قبل النظام' }));
+        sum.paidCount++; sum.paidAmount += inst.amount;
+      }
+      sum.deposits++; sum.capital += v.principal; sum.monthlyProfit += cycleOrdinary({ principal: v.principal, ratePpm: v.ratePpm, months: 1 }).monthly;
+      for (const inst of v.overdueInstallments) { sum.overdueCount++; sum.overdueAmount += inst.amount; }
+      preview.push({ rowNo: v.rowNo, name: g.name, existing: g.match?.name ?? null, nameDiffers: !!g.nameDiffers, sameNameExists: !!g.sameNameExists, principal: v.principal, ratePpm: v.ratePpm, startDate: v.startDate, payout: v.payout, tasfyaMonths: v.tasfyaMonths, paid: v.paid, overdue: v.overdueInstallments.length });
+    }
+  }
+  const net = sum.capital - sum.paidAmount;
+  if (net !== 0n) recordCash(ctx, { kind: net > 0n ? 'CASH_OUT' : 'CASH_IN', amount: net > 0n ? net : -net, businessDate: ctx.today, note: 'موازنة الاستيراد: رأس المال المستورد مُشغّل من قبل والأرباح المستوردة دُفعت قبل النظام' });
+  audit(ctx, { action: 'IMPORT', entityType: 'import', entityId: digest, reason: String(fileName ?? '').slice(0, 120) || null,
+    after: { digest, investorsNew: sum.investorsNew, investorsExisting: sum.investorsExisting, deposits: sum.deposits, capital: sum.capital, paidCount: sum.paidCount } });
+  return { digest, summary: sum, rows: preview };
 }

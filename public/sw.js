@@ -1,9 +1,9 @@
 // Service worker: caches only the app shell (code, styles, icons) so the app opens without internet.
 // Financial data is NEVER cached here: it is kept by the app itself, encrypted with the local PIN.
-const VERSION = 'shell-v2';
+const VERSION = 'shell-v3';
 const SHELL = ['/', '/index.html', '/styles.css', '/manifest.webmanifest', '/icon.svg', '/icon-192.png',
-  '/js/app.js', '/js/api.js', '/js/ui.js', '/js/store.js', '/js/views.js', '/js/texts.js', '/js/xlsx.js',
-  '/shared/money.js', '/shared/dates.js', '/shared/accounting.js'];
+  '/js/app.js', '/js/api.js', '/js/ui.js', '/js/store.js', '/js/views.js', '/js/texts.js', '/js/xlsx.js', '/js/xlsx-read.js', '/js/import-view.js',
+  '/shared/money.js', '/shared/dates.js', '/shared/accounting.js', '/shared/import.js'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

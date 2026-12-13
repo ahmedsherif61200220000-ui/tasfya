@@ -12,7 +12,7 @@ import { parseRate } from '../shared/money.js';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC_ROOTS = { '/shared/': path.join(ROOT, 'shared'), '/': path.join(ROOT, 'public') };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.ico': 'image/x-icon' };
-const SESSION_IDLE_DAYS = 14, SESSION_MAX_DAYS = 60, MAX_BODY = 256 * 1024;
+const SESSION_IDLE_DAYS = 14, SESSION_MAX_DAYS = 60, MAX_BODY = 256 * 1024, MAX_IMPORT_BODY = 1024 * 1024; // import: up to 500 rows of Arabic text
 
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x));
 
@@ -153,6 +153,12 @@ export function createApp({ db, keys, clock = () => new Date(), tz = 'Africa/Cai
     ['POST', /^\/api\/cycles\/([\w-]+)\/close$/, W, (c, b, [id]) => D.closeTasfya(c, id, { workValue: big(b.workValue), expectedSettlement: b.expectedSettlement })],
     ['POST', /^\/api\/closures\/([\w-]+)\/reverse$/, W, (c, b, [id]) => (D.reverseTasfya(c, id, b.reason), { ok: true })],
 
+    // Import preview: the real import runs inside a transaction that is always rolled back, so the preview shows
+    // exactly what the import will do (including database checks) without changing anything.
+    ['POST', /^\/api\/import\/preview$/, { noTx: true, admin: true }, (c, b) => {
+      try { tx(db, () => { throw Object.assign(new Error('DRY_RUN'), { result: D.importRows(c, { ...b, requireDigest: false }) }); }); } catch (e) { if (e.message === 'DRY_RUN') return e.result; throw e; }
+    }],
+    ['POST', /^\/api\/import$/, { write: true, admin: true }, (c, b) => D.importRows(c, { ...b, requireDigest: true })],
     ['GET', /^\/api\/forecast$/, R, (c) => D.forecast(c)],
     ['GET', /^\/api\/reports\/period$/, R, (c, b, m, url) => D.periodReport(c, url.searchParams.get('from'), url.searchParams.get('to'))],
     ['GET', /^\/api\/receipts\/(\d{1,12})$/, R, (c, b, [n]) => D.receipt(c, n)],
@@ -211,9 +217,9 @@ export function createApp({ db, keys, clock = () => new Date(), tz = 'Africa/Cai
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra });
     res.end(s);
   };
-  async function readBody(req) {
+  async function readBody(req, max = MAX_BODY) {
     const chunks = []; let size = 0;
-    for await (const ch of req) { size += ch.length; if (size > MAX_BODY) throw new D.AppError('BODY_TOO_LARGE', 413); chunks.push(ch); }
+    for await (const ch of req) { size += ch.length; if (size > max) throw new D.AppError('BODY_TOO_LARGE', 413); chunks.push(ch); }
     if (!size) return {};
     let v; try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new D.AppError('INVALID_JSON'); }
     if (v === null || typeof v !== 'object' || Array.isArray(v)) throw new D.AppError('INVALID_JSON'); // the body is always one JSON object
@@ -247,7 +253,7 @@ export function createApp({ db, keys, clock = () => new Date(), tz = 'Africa/Cai
         let originHost = null; try { originHost = origin ? new URL(origin).host : null; } catch { /* 'null' or garbage */ }
         if (origin && originHost !== req.headers.host) throw new D.AppError('BAD_ORIGIN', 403);
       }
-      const body = isWrite ? await readBody(req) : {};
+      const body = isWrite ? await readBody(req, /^\/api\/import(\/preview)?$/.test(url.pathname) ? MAX_IMPORT_BODY : MAX_BODY) : {};
       if (req.method === 'POST' && url.pathname === '/api/auth/login') {
         const c = ctxBase();
         const r = tx(db, () => { try { return { ok: login(c, body, req) }; } catch (e) { return { err: e }; } }); // failed attempts are still recorded
