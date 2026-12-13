@@ -7,7 +7,7 @@ import * as sqlite from 'node:sqlite';
 const sqliteBackup = sqlite.backup;
 const DatabaseSync = sqlite.Database ?? sqlite.DatabaseSync;
 import { encrypt, decrypt, sha256 } from './crypto.js';
-import { verifyAuditChain, verifyRowsAgainstAudit } from './audit.js';
+import { verifyAuditChain, verifyRowsAgainstAudit, chainHead } from './audit.js';
 import { q as makeQ } from './db.js';
 
 const MAGIC = Buffer.from('TSFYBK1\n');
@@ -19,6 +19,9 @@ function writeAtomic(file, data) {
   try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
 }
+
+/** Remove a SQLite file together with the -wal / -shm files SQLite may have created next to it. */
+function rmDb(file) { for (const ext of ['', '-wal', '-shm', '-journal']) fs.rmSync(file + ext, { force: true }); }
 
 export function readState(dir) {
   try { return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { return { lastSuccess: null, lastFailure: null }; }
@@ -49,31 +52,35 @@ export function verifyBackupFile(file, keys, tmpDir) {
     const q = makeQ(db);
     const integrity = q.get('PRAGMA integrity_check').integrity_check;
     const chain = verifyAuditChain(q, keys.audit);
-    const rows = verifyRowsAgainstAudit(q);
+    const rows = verifyRowsAgainstAudit(q, keys.audit);
+    const version = Number(q.get('PRAGMA user_version').user_version);
     const ok = integrity === 'ok' && chain.ok && rows.ok && chain.count === header.auditCount && chain.head === header.auditHead;
-    return { ok, header, integrity, chainOk: chain.ok, rowsOk: rows.ok, auditCount: chain.count };
-  } finally { db?.close(); fs.rmSync(tmp, { force: true }); }
+    return { ok, header, integrity, chainOk: chain.ok, rowsOk: rows.ok, auditCount: chain.count, schemaVersion: version };
+  } finally { db?.close(); rmDb(tmp); }
 }
 
 export async function createBackup({ db, keys, dir, offsiteDir, reason = 'scheduled', userId = 'system', schemaVersion, now = new Date() }) {
   fs.mkdirSync(dir, { recursive: true });
-  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  // never reuse an existing file name (two backups in the same millisecond would overwrite a good copy)
+  let t = +now, stamp;
+  do { stamp = new Date(t++).toISOString().replace(/[:.]/g, '-'); } while (fs.existsSync(path.join(dir, `backup-${stamp}-${reason}.tsfy`)));
   const tmp = path.join(dir, `.snap-${stamp}.db`);
   try {
     await sqliteBackup(db, tmp); // consistent online snapshot (SQLite backup API)
     const plain = fs.readFileSync(tmp);
     const snap = new DatabaseSync(tmp, { readOnly: true });
     const chain = verifyAuditChain(makeQ(snap), keys.audit);
+    const head = chainHead(makeQ(snap));
     snap.close();
     if (!chain.ok) throw new Error('LIVE_AUDIT_CHAIN_BROKEN');
-    const header = { v: 1, createdAt: now.toISOString(), reason, userId, schemaVersion, sha256: sha256(plain), size: plain.length, auditCount: chain.count, auditHead: chain.head, keyFingerprint: keys.fingerprint };
+    const header = { v: 1, createdAt: now.toISOString(), reason, userId, schemaVersion, sha256: sha256(plain), size: plain.length, auditCount: chain.count, auditHead: chain.head, auditSeq: head.seq, keyFingerprint: keys.fingerprint };
     const headerRaw = JSON.stringify(header);
     const hb = Buffer.from(headerRaw);
     const len = Buffer.alloc(4); len.writeUInt32BE(hb.length);
     const file = path.join(dir, `backup-${stamp}-${reason}.tsfy`);
     writeAtomic(file, Buffer.concat([MAGIC, len, hb, encrypt(keys.backup, zlib.gzipSync(plain), headerRaw)]));
-    const v = verifyBackupFile(file, keys, dir);
-    if (!v.ok) throw new Error('BACKUP_VERIFY_FAILED');
+    let v; try { v = verifyBackupFile(file, keys, dir); } catch { v = { ok: false }; }
+    if (!v.ok) { fs.rmSync(file, { force: true }); throw new Error('BACKUP_VERIFY_FAILED'); } // a file that failed verification is never kept
     let offsite = null;
     if (offsiteDir) {
       try {
@@ -83,14 +90,14 @@ export async function createBackup({ db, keys, dir, offsiteDir, reason = 'schedu
         offsite = sha256(fs.readFileSync(dest)) === sha256(fs.readFileSync(file)) ? 'ok' : 'mismatch';
       } catch (e) { offsite = 'failed: ' + e.code; }
     }
-    const result = { at: now.toISOString(), file: path.basename(file), reason, size: plain.length, auditCount: chain.count, verified: true, offsite };
+    const result = { at: now.toISOString(), file: path.basename(file), reason, size: plain.length, auditCount: chain.count, auditSeq: head.seq, auditHead: chain.head, verified: true, offsite };
     writeState(dir, { lastSuccess: result, ...(offsite && offsite !== 'ok' ? { lastOffsiteFailure: result } : {}) });
     prune(dir, now);
     return result;
   } catch (e) {
     writeState(dir, { lastFailure: { at: now.toISOString(), reason, error: e.message } });
     throw e;
-  } finally { fs.rmSync(tmp, { force: true }); }
+  } finally { rmDb(tmp); }
 }
 
 export function listBackups(dir) {
@@ -132,15 +139,31 @@ function prune(dir, now) {
 export async function restoreBackup({ file, keys, dbPath, dir, allowOlder = false, schemaVersion }) {
   const v = verifyBackupFile(file, keys, dir);
   if (!v.ok) throw new Error('BACKUP_NOT_VALID');
+  // a backup made by a newer version of the app would leave a database this version refuses to open
+  if (schemaVersion != null && (v.schemaVersion > schemaVersion || Number(v.header.schemaVersion ?? 0) > schemaVersion)) {
+    throw new Error(`BACKUP_FROM_NEWER_VERSION (backup schema ${v.schemaVersion}, this app ${schemaVersion})`);
+  }
+  let movedAside = null;
   if (fs.existsSync(dbPath)) {
-    const cur = new DatabaseSync(dbPath);
-    const curCount = Number(cur.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n);
-    if (curCount > v.header.auditCount && !allowOlder) { cur.close(); throw new Error(`BACKUP_OLDER_THAN_CURRENT (backup has ${v.header.auditCount} audit rows, current DB has ${curCount})`); }
-    await createBackup({ db: cur, keys, dir, reason: 'pre-restore', schemaVersion });
-    cur.close();
+    let cur = null, curCount = null;
+    try {
+      cur = new DatabaseSync(dbPath);
+      if (cur.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('corrupt');
+      curCount = Number(cur.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n);
+    } catch { cur?.close(); cur = null; }
+    if (cur) {
+      if (curCount > v.header.auditCount && !allowOlder) { cur.close(); throw new Error(`BACKUP_OLDER_THAN_CURRENT (backup has ${v.header.auditCount} audit rows, current DB has ${curCount})`); }
+      try { await createBackup({ db: cur, keys, dir, reason: 'pre-restore', schemaVersion }); } finally { cur.close(); }
+    } else {
+      // The current database cannot be read (the main disaster case). It cannot be backed up, so it is kept
+      // as a file next to the database instead; this needs the same explicit confirmation as an older restore.
+      if (!allowOlder) throw new Error('CURRENT_DB_UNREADABLE (use --allow-older to restore; the damaged file is kept aside)');
+      movedAside = `${dbPath}.damaged-${Date.now()}`;
+      for (const ext of ['', '-wal', '-shm']) if (fs.existsSync(dbPath + ext)) fs.renameSync(dbPath + ext, movedAside + ext);
+    }
   }
   const { plain } = openBackup(file, keys.backup);
   for (const ext of ['-wal', '-shm']) fs.rmSync(dbPath + ext, { force: true });
   writeAtomic(dbPath, plain);
-  return v.header;
+  return { ...v.header, movedAside };
 }

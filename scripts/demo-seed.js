@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { openDb, migrate, q as makeQ, tx } from '../server/db.js';
 import { deriveKeys, hashPassword, encrypt, totpAt, randomId } from '../server/crypto.js';
-import { appendAudit } from '../server/audit.js';
+import { appendAudit, currentFingerprint } from '../server/audit.js';
 import * as D from '../server/domain.js';
 import { todayIn, addMonths } from '../shared/dates.js';
 
@@ -38,7 +38,7 @@ for (const u of users) {
   u.id = randomId();
   u.totpSecret = Array.from(crypto.randomBytes(32), (b) => B32[b & 31]).join('');
   q.run('INSERT INTO users (id, username, display_name, role, pw_hash, totp_enc, created_at) VALUES (?,?,?,?,?,?,?)', u.id, u.username, u.displayName, 'admin', hashPassword(u.password), encrypt(keys.field, Buffer.from(u.totpSecret), 'totp:' + u.id).toString('base64'), new Date().toISOString());
-  appendAudit(q, keys.audit, { at: new Date().toISOString(), userId: 'seed', action: 'USER_CREATE', entityType: 'users', entityId: u.id });
+  appendAudit(q, keys.audit, { at: new Date().toISOString(), userId: 'seed', action: 'USER_CREATE', entityType: 'users', entityId: u.id, after: { username: u.username, role: 'admin', _fp: currentFingerprint(q, keys.audit, 'users', u.id) } });
 }
 fs.writeFileSync(credFile, JSON.stringify({ note: 'DEMO ONLY - fictitious installation', users: users.map(({ username, password, totpSecret }) => ({ username, password, totpSecret })) }, null, 2));
 

@@ -8,6 +8,8 @@ import { openDb, migrate, q as makeQ } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { deriveKeys, hashPassword, newTotpSecret, encrypt, totpAt, randomId } from '../server/crypto.js';
 import { createBackup, readState } from '../server/backup.js';
+import { appendAudit, currentFingerprint } from '../server/audit.js';
+import { fileAnchor } from '../server/anchor.js';
 
 export async function startTestServer({ start = '2025-01-01T09:00:00Z' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasfya-test-'));
@@ -20,7 +22,8 @@ export async function startTestServer({ start = '2025-01-01T09:00:00Z' } = {}) {
   const backupDir = path.join(dir, 'backups');
   // same contract as server/index.js: failures are reported, not thrown
   const runBackup = (reason) => createBackup({ db, keys, dir: backupDir, reason, schemaVersion: 1, now: clock() }).catch((e) => ({ error: e.message }));
-  const app = createApp({ db, keys, clock, runBackup, backupStatus: () => readState(backupDir) });
+  const anchor = fileAnchor(path.join(dir, 'audit-anchor.json'));
+  const app = createApp({ db, keys, clock, runBackup, anchor, trustProxy: true, backupStatus: () => readState(backupDir) });
   const server = http.createServer(app);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -30,6 +33,7 @@ export async function startTestServer({ start = '2025-01-01T09:00:00Z' } = {}) {
   function addUser(username, role = 'admin', password = 'correct horse battery') {
     const id = randomId(); const secret = newTotpSecret();
     q.run('INSERT INTO users (id, username, display_name, role, pw_hash, totp_enc, created_at) VALUES (?,?,?,?,?,?,?)', id, username, username, role, hashPassword(password), encrypt(keys.field, Buffer.from(secret), 'totp:' + id).toString('base64'), now.toISOString());
+    appendAudit(q, keys.audit, { at: now.toISOString(), userId: 'test', action: 'USER_CREATE', entityType: 'users', entityId: id, after: { username, role, _fp: currentFingerprint(q, keys.audit, 'users', id) } });
     users[username] = { id, secret, password };
     return users[username];
   }
@@ -58,7 +62,7 @@ export async function startTestServer({ start = '2025-01-01T09:00:00Z' } = {}) {
     return c;
   }
   return {
-    dir, dbPath, db, q, keys, base, backupDir, request, login, addUser, totp, users,
+    dir, dbPath, db, q, keys, base, backupDir, anchor, request, login, addUser, totp, users,
     setNow: (iso) => { now = new Date(iso); }, advanceDays: (n) => { now = new Date(+now + n * 864e5); },
     close: async () => { await new Promise((r) => server.close(r)); db.close(); fs.rmSync(dir, { recursive: true, force: true }); },
   };

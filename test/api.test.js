@@ -39,7 +39,8 @@ test('auth: wrong password / wrong TOTP / unknown user all give the same error; 
   assert.equal((await bad({ username: 'locky', password: 'correct horse battery', totp: '000000' })).data.error, 'INVALID_CREDENTIALS');
   for (let i = 0; i < 4; i++) await bad({ username: 'locky', password: 'wrong-password', totp: '000000' });
   const r = await bad({ username: 'locky', password: 'correct horse battery', totp: t.totp('locky') });
-  assert.equal(r.status, 423); // locked even with the right credentials
+  assert.equal(r.status, 429); // throttled even with the right credentials
+  assert.equal(r.data.error, 'TOO_MANY_ATTEMPTS');
 });
 test('auth: no session -> 401; viewer cannot write', async (tc) => {
   await env(tc);
@@ -195,11 +196,16 @@ test('full Tasfya flow: incomplete payments example (5,360), closed cycle protec
   // explicit correction: reverse the closure with a reason, then close again with the right work value
   const shortReason = await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason: 'خطأ' } });
   assert.equal(shortReason.data.error, 'REASON_REQUIRED_LONG');
-  assert.equal((await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason: 'قيمة العمل الصحيحة 150,000 وليس 80,000' } })).status, 200);
+  // the 4,000 already paid out belongs to this closure: it must be reversed first (red-team RT-06)
+  const reason = 'قيمة العمل الصحيحة 150,000 وليس 80,000';
+  assert.equal((await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason } })).data.error, 'SETTLEMENT_MOVEMENTS_EXIST');
+  const payout = (await detail(a, id)).ledger.find((l) => l.kind === 'SETTLEMENT_PAYOUT');
+  assert.equal((await a('POST', `/api/ledger/${payout.id}/reverse`, { body: { reason } })).status, 200);
+  assert.equal((await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason } })).status, 200);
   const re = await a('POST', `/api/cycles/${cyc.id}/close`, { body: { workValue: E(150000), expectedSettlement: E(28800 - 11000) } });
   assert.equal(re.status, 200, JSON.stringify(re.data));
   cyc = (await detail(a, id)).deposits[0].cycles[0];
-  assert.equal(cyc.settlement.outstanding, E(17800 - 4000)); // earlier payout still counted, nothing lost
+  assert.equal(cyc.settlement.outstanding, E(17800)); // the new figure, owed in full again: the old payout was reversed
   const audit = (await a('GET', `/api/audit?investor=${id}`)).data.entries;
   assert.ok(audit.some((e) => e.entity_type === 'closure_reversals'));
 });

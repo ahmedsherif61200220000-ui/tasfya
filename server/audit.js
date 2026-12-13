@@ -49,14 +49,65 @@ export function verifyAuditChain(q, key) {
 }
 
 /**
+ * The chain alone cannot reveal that its newest rows were cut off. The head (seq + hash) is therefore also kept
+ * outside the database (anchor file next to it, and inside every backup header). The anchored row must still
+ * exist with the same hash.
+ */
+export function chainHead(q) {
+  const r = q.get('SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1');
+  return r ? { seq: Number(r.seq), hash: r.hash } : { seq: 0, hash: GENESIS };
+}
+export function checkAnchor(q, anchor) {
+  if (!anchor || !anchor.seq) return { ok: true, checked: false };
+  const r = q.get('SELECT hash FROM audit_log WHERE seq = ?', anchor.seq);
+  if (!r) return { ok: false, checked: true, problem: 'ANCHORED_ROWS_MISSING', anchor };
+  if (r.hash !== anchor.hash) return { ok: false, checked: true, problem: 'ANCHOR_HASH_MISMATCH', anchor };
+  return { ok: true, checked: true };
+}
+
+/**
  * Cross-check: every row of every append-only table must equal the snapshot recorded in its CREATE audit entry.
  * Detects rows edited or inserted behind the application's back (e.g. with triggers dropped).
  */
 export const AUDITED_TABLES = ['deposits', 'deposit_cancellations', 'cycles', 'term_changes', 'term_change_cancellations', 'closures', 'closure_reversals', 'ledger'];
 const PK = { deposit_cancellations: 'deposit_id', term_change_cancellations: 'term_change_id', closure_reversals: 'closure_id' };
 
-export function verifyRowsAgainstAudit(q) {
+/**
+ * Mutable tables (investors, users, settings): every change records, in its audit entry, a keyed fingerprint
+ * (`_fp`) of the protected columns after the change. Secrets (password hash, encrypted TOTP) are covered by the
+ * fingerprint but never written into the log. The latest fingerprint must match the row as it is now.
+ * Volatile columns (login counters, last TOTP step) are deliberately not protected.
+ */
+export const MUTABLE = {
+  investors: { pk: 'id', cols: ['id', 'name', 'phone', 'notes', 'archived_at', 'created_at', 'created_by', 'version'] },
+  users: { pk: 'id', cols: ['id', 'username', 'display_name', 'role', 'pw_hash', 'totp_enc', 'status', 'created_at'] },
+  settings: { pk: 'key', cols: ['key', 'value'] },
+};
+export function rowFingerprint(key, table, row) {
+  return hmac(key, `row:${table}|` + canonical(MUTABLE[table].cols.map((c) => row[c] ?? null)));
+}
+/** Fingerprint of the row as it is now in the database (call right after the change, inside the transaction). */
+export function currentFingerprint(q, key, table, id) {
+  const { pk } = MUTABLE[table];
+  const row = q.get(`SELECT * FROM ${table} WHERE ${pk} = ?`, id); // table/pk from the constant above
+  return row ? rowFingerprint(key, table, row) : null;
+}
+
+export function verifyRowsAgainstAudit(q, key) {
   const problems = [];
+  if (key) {
+    for (const [t, { pk }] of Object.entries(MUTABLE)) {
+      const latest = new Map();
+      for (const a of q.all("SELECT entity_id, after_json FROM audit_log WHERE entity_type = ? AND after_json LIKE '%\"_fp\":%' ORDER BY seq", t)) {
+        try { latest.set(a.entity_id, JSON.parse(a.after_json)._fp); } catch { /* malformed entry: the chain check reports tampering */ }
+      }
+      for (const r of q.all(`SELECT * FROM ${t}`)) {
+        const fp = latest.get(r[pk]);
+        if (!fp) problems.push({ table: t, id: r[pk], problem: 'NO_AUDIT_ENTRY' });
+        else if (fp !== rowFingerprint(key, t, r)) problems.push({ table: t, id: r[pk], problem: 'ROW_DIFFERS_FROM_AUDIT' });
+      }
+    }
+  }
   for (const t of AUDITED_TABLES) {
     const pk = PK[t] ?? 'id';
     const snaps = new Map();

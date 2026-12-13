@@ -1,9 +1,9 @@
 // Business operations. Every exported mutating function must run inside db.tx() (the HTTP layer does it),
 // so each operation is atomic and the two admins' writes are serialised.
 import { randomId } from './crypto.js';
-import { appendAudit } from './audit.js';
+import { appendAudit, currentFingerprint } from './audit.js';
 import { MAX_AMOUNT } from '../shared/money.js';
-import { isValidDate, compareDates, addMonths, addDays } from '../shared/dates.js';
+import { isValidDate, compareDates, addMonths, addDays, todayIn } from '../shared/dates.js';
 import {
   buildCycle, cycleOrdinary, cycleInstallments, installmentStatus, computeTasfya, settlementOutstanding,
   checkSettlementMovement, validateDepositTerms, accruedToDate, liquidityForecast, CASH_SIGN, CHANGE, RuleError,
@@ -35,12 +35,20 @@ const requireText = (s, min, max, code) => {
   if (typeof s !== 'string' || s.trim().length < min || s.trim().length > max) fail(code);
   return s.trim();
 };
+/** Strict integer parsing for piasters: a bigint, a safe integer, or a string of digits (optional leading '-'). */
+export function strictInt(v, code = 'INVALID_AMOUNT') {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === 'string' && /^-?\d{1,20}$/.test(v)) return BigInt(v);
+  return fail(code);
+}
 const requireAmount = (v) => {
-  let a;
-  try { a = BigInt(v); } catch { fail('INVALID_AMOUNT'); }
+  const a = strictInt(v);
   if (a <= 0n || a > MAX_AMOUNT) fail('INVALID_AMOUNT');
   return a;
 };
+/** Business (Cairo) date of a stored UTC timestamp. */
+export const businessDateOf = (ctx, iso) => todayIn(ctx.tz ?? 'Africa/Cairo', new Date(iso));
 const requireDate = (d, code = 'INVALID_DATE') => { if (!isValidDate(d)) fail(code); return d; };
 const NOT_REVERSED = 'NOT EXISTS (SELECT 1 FROM ledger r WHERE r.reversal_of = l.id)';
 
@@ -119,7 +127,7 @@ export function createInvestor(ctx, { name, phone, notes }) {
   const row = { id: randomId(), name: requireText(name, 2, 120, 'INVALID_NAME'), phone: normPhone(phone), notes: notes ? requireText(notes, 0, 2000, 'INVALID_NOTES') : null, archived_at: null, created_at: ctx.nowIso, created_by: ctx.user.id, version: 1 };
   if (row.phone && ctx.q.get('SELECT id FROM investors WHERE phone = ? AND archived_at IS NULL', row.phone)) fail('PHONE_EXISTS', 409);
   ctx.q.run('INSERT INTO investors (id, name, phone, notes, archived_at, created_at, created_by, version) VALUES (?,?,?,?,?,?,?,?)', row.id, row.name, row.phone, row.notes, null, row.created_at, row.created_by, 1);
-  audit(ctx, { action: 'INVESTOR_CREATE', entityType: 'investors', entityId: row.id, investorId: row.id, after: row });
+  audit(ctx, { action: 'INVESTOR_CREATE', entityType: 'investors', entityId: row.id, investorId: row.id, after: { ...row, _fp: currentFingerprint(ctx.q, ctx.keys.audit, 'investors', row.id) } });
   return row;
 }
 function normPhone(p) {
@@ -131,11 +139,16 @@ function normPhone(p) {
 function getInvestorRow(ctx, id) { const r = ctx.q.get('SELECT * FROM investors WHERE id = ?', id); if (!r) fail('NOT_FOUND', 404); return r; }
 export function updateInvestor(ctx, id, { name, phone, notes, version }) {
   const before = getInvestorRow(ctx, id);
-  if (BigInt(version ?? -1) !== before.version) fail('STALE_VERSION', 409); // optimistic concurrency, never last-write-wins
-  const after = { name: requireText(name, 2, 120, 'INVALID_NAME'), phone: normPhone(phone), notes: notes ? requireText(notes, 0, 2000, 'INVALID_NOTES') : null };
+  if (strictInt(version ?? -1, 'INVALID_VERSION') !== before.version) fail('STALE_VERSION', 409); // optimistic concurrency, never last-write-wins
+  // a field that is not sent keeps its value (only an explicit null or '' clears it)
+  const after = {
+    name: requireText(name === undefined ? before.name : name, 2, 120, 'INVALID_NAME'),
+    phone: phone === undefined ? before.phone : normPhone(phone),
+    notes: notes === undefined ? before.notes : notes ? requireText(notes, 0, 2000, 'INVALID_NOTES') : null,
+  };
   if (after.phone && ctx.q.get('SELECT id FROM investors WHERE phone = ? AND archived_at IS NULL AND id <> ?', after.phone, id)) fail('PHONE_EXISTS', 409);
   ctx.q.run('UPDATE investors SET name = ?, phone = ?, notes = ?, version = version + 1 WHERE id = ? AND version = ?', after.name, after.phone, after.notes, id, before.version);
-  audit(ctx, { action: 'INVESTOR_UPDATE', entityType: 'investors', entityId: id, investorId: id, before: { name: before.name, phone: before.phone, notes: before.notes }, after });
+  audit(ctx, { action: 'INVESTOR_UPDATE', entityType: 'investors', entityId: id, investorId: id, before: { name: before.name, phone: before.phone, notes: before.notes }, after: { ...after, _fp: currentFingerprint(ctx.q, ctx.keys.audit, 'investors', id) } });
   return ctx.q.get('SELECT * FROM investors WHERE id = ?', id);
 }
 export function setInvestorArchived(ctx, id, archived, reason) {
@@ -147,16 +160,19 @@ export function setInvestorArchived(ctx, id, archived, reason) {
     if (s.deposits.some((d) => d.status === 'active' || d.status === 'scheduled')) fail('HAS_ACTIVE_DEPOSITS', 409);
     if (s.deposits.some((d) => d.status !== 'cancelled' && d.cycles.some((c) => c.state === 'awaiting_tasfya'))) fail('HAS_PENDING_TASFYA', 409);
     if (s.totals.owedToInvestor > 0n || s.totals.owedByInvestor > 0n) fail('HAS_OPEN_BALANCES', 409);
-  } else if (!inv.archived_at) fail('NOT_ARCHIVED', 409);
+  } else {
+    if (!inv.archived_at) fail('NOT_ARCHIVED', 409);
+    if (inv.phone && ctx.q.get('SELECT id FROM investors WHERE phone = ? AND archived_at IS NULL AND id <> ?', inv.phone, id)) fail('PHONE_EXISTS', 409);
+  }
   ctx.q.run('UPDATE investors SET archived_at = ?, version = version + 1 WHERE id = ?', archived ? ctx.nowIso : null, id);
-  audit(ctx, { action: archived ? 'INVESTOR_ARCHIVE' : 'INVESTOR_UNARCHIVE', entityType: 'investors', entityId: id, investorId: id, reason });
+  audit(ctx, { action: archived ? 'INVESTOR_ARCHIVE' : 'INVESTOR_UNARCHIVE', entityType: 'investors', entityId: id, investorId: id, reason, after: { _fp: currentFingerprint(ctx.q, ctx.keys.audit, 'investors', id) } });
 }
 
 // ---------------------------------------------------------------- deposits
 export function createDeposit(ctx, { investorId, principal, ratePpm, startDate, payout, tasfyaMonths, receivedDate, method, note }) {
   const inv = getInvestorRow(ctx, investorId);
   if (inv.archived_at) fail('INVESTOR_ARCHIVED', 409);
-  const terms = { principal: requireAmount(principal), ratePpm: BigInt(ratePpm ?? 0), startDate: requireDate(startDate), payout, tasfyaMonths: Number(tasfyaMonths) };
+  const terms = { principal: requireAmount(principal), ratePpm: strictInt(ratePpm ?? 0, 'INVALID_RATE'), startDate: requireDate(startDate), payout, tasfyaMonths: Number(tasfyaMonths) };
   try { validateDepositTerms(terms); } catch (e) { fail(e.code ?? 'INVALID_TERMS'); }
   if (compareDates(terms.startDate, addMonths(ctx.today, 12)) > 0) fail('START_TOO_FAR');
   const recv = requireDate(receivedDate ?? terms.startDate);
@@ -196,7 +212,8 @@ export function addTermChange(ctx, depositId, { type, ratePpm, amount, reason })
   const no = last.no + 1;
   const existing = activeChanges(ctx, depositId).filter((c) => c.effectiveCycleNo === no);
   if (type === CHANGE.WITHDRAW_FULL ? existing.length : existing.some((c) => c.type === CHANGE.WITHDRAW_FULL)) fail('CONFLICTING_CHANGES', 409);
-  const change = { id: randomId(), deposit_id: depositId, effective_cycle_no: no, type, rate_ppm: type === CHANGE.RATE ? BigInt(ratePpm ?? 0) : null, amount: type === CHANGE.WITHDRAW_PARTIAL ? requireAmount(amount) : null, reason, created_at: ctx.nowIso, created_by: ctx.user.id };
+  if (type === CHANGE.WITHDRAW_PARTIAL && existing.some((c) => c.type === CHANGE.WITHDRAW_PARTIAL && c.amount === strictInt(amount))) fail('DUPLICATE_CHANGE', 409);
+  const change = { id: randomId(), deposit_id: depositId, effective_cycle_no: no, type, rate_ppm: type === CHANGE.RATE ? strictInt(ratePpm ?? 0, 'INVALID_RATE') : null, amount: type === CHANGE.WITHDRAW_PARTIAL ? requireAmount(amount) : null, reason, created_at: ctx.nowIso, created_by: ctx.user.id };
   if (type === CHANGE.RATE && (change.rate_ppm <= 0n || change.rate_ppm > 1_000_000n)) fail('INVALID_RATE');
   try { buildCycle(d, last, [...existing, { effectiveCycleNo: no, type, ratePpm: change.rate_ppm, amount: change.amount }]); } catch (e) { fail(e.code ?? 'INVALID_CHANGE'); }
   insert(ctx, 'term_changes', change, { investorId: d.investorId });
@@ -304,6 +321,8 @@ export function recordPayments(ctx, { items, businessDate, method, note }) {
   if (!Array.isArray(items) || items.length < 1 || items.length > 100) fail('INVALID_ITEMS');
   const date = requireDate(businessDate);
   if (compareDates(date, ctx.today) > 0) fail('DATE_IN_FUTURE');
+  if (method != null && (typeof method !== 'string' || method.length > 40)) fail('INVALID_METHOD');
+  if (note != null && typeof note !== 'string') fail('INVALID_NOTE');
   const batch = randomId();
   const out = [];
   for (const it of items) {
@@ -316,6 +335,7 @@ export function recordPayments(ctx, { items, businessDate, method, note }) {
     if (it.kind === 'PROFIT') {
       const c = cycles.find((x) => x.no === Number(it.cycleNo)) ?? fail('NOT_FOUND', 404);
       if (activeClosure(ctx, c.id)) fail('CYCLE_CLOSED', 409);
+      if (compareDates(date, c.startDate) < 0) fail('DATE_BEFORE_CYCLE');
       const inst = cycleInstallments(c, d).find((x) => x.no === Number(it.installmentNo)) ?? fail('NOT_FOUND', 404);
       const paid = profitPaidByInstallment(ctx, c.id).get(inst.no) ?? 0n;
       const remaining = inst.amount - paid;
@@ -325,12 +345,14 @@ export function recordPayments(ctx, { items, businessDate, method, note }) {
     } else if (it.kind === 'SETTLEMENT_PAYOUT' || it.kind === 'SETTLEMENT_REFUND') {
       const c = cycles.find((x) => x.no === Number(it.cycleNo)) ?? fail('NOT_FOUND', 404);
       const cl = activeClosure(ctx, c.id) ?? fail('CYCLE_NOT_CLOSED', 409);
+      if (compareDates(date, businessDateOf(ctx, cl.createdAt)) < 0) fail('DATE_BEFORE_TASFYA');
       const outstanding = settlementOutstanding(cl.settlement, netSum(ctx, "l.kind = 'SETTLEMENT_PAYOUT' AND l.cycle_id = ?", c.id), netSum(ctx, "l.kind = 'SETTLEMENT_REFUND' AND l.cycle_id = ?", c.id));
       try { checkSettlementMovement(outstanding, it.kind, amount); } catch (e) { if (e instanceof RuleError) fail(e.code, 409, e.details && { outstanding: String(e.details.outstanding) }); throw e; }
       out.push(ledgerInsert(ctx, { ...base, kind: it.kind, cycle_id: c.id }));
     } else if (it.kind === 'CAPITAL_OUT') {
       const w = withdrawalObligations(ctx, d, cycles, activeChanges(ctx, d.id)).find((x) => x.termChangeId === it.termChangeId) ?? fail('NOT_FOUND', 404);
       if (!w.applied) fail('WITHDRAWAL_NOT_DUE', 409);
+      if (compareDates(date, w.dueDate) < 0) fail('DATE_BEFORE_WITHDRAWAL');
       if (w.outstanding <= 0n) fail('ALREADY_PAID', 409);
       if (amount > w.outstanding) fail('EXCEEDS_REMAINING', 409, { remaining: w.outstanding.toString() });
       out.push(ledgerInsert(ctx, { ...base, kind: 'CAPITAL_OUT', term_change_id: w.termChangeId }));
@@ -367,7 +389,7 @@ function cycleForClose(ctx, cycleId) {
 export function previewTasfya(ctx, cycleId, workValue) {
   const { cycle, d } = cycleForClose(ctx, cycleId);
   const paid = [...profitPaidByInstallment(ctx, cycle.id).values()].reduce((s, x) => s + x, 0n);
-  let wv; try { wv = BigInt(workValue); } catch { fail('INVALID_WORK_VALUE'); }
+  const wv = strictInt(workValue, 'INVALID_WORK_VALUE');
   try { return { cycle, deposit: d, figures: computeTasfya(cycle, wv, paid) }; } catch (e) { fail(e.code ?? 'INVALID'); }
 }
 /**
@@ -382,7 +404,7 @@ export function closeTasfya(ctx, cycleId, { workValue, expectedSettlement }) {
     const prev = ctx.q.get('SELECT id FROM cycles WHERE deposit_id = ? AND no = ?', d.id, cycle.no - 1);
     if (!activeClosure(ctx, prev.id)) fail('PREVIOUS_CYCLE_OPEN', 409);
   }
-  if (expectedSettlement === undefined || BigInt(expectedSettlement) !== figures.settlement) fail('FIGURES_CHANGED', 409, { settlement: figures.settlement.toString() });
+  if (expectedSettlement === undefined || strictInt(expectedSettlement, 'INVALID_AMOUNT') !== figures.settlement) fail('FIGURES_CHANGED', 409, { settlement: figures.settlement.toString() });
   const row = { id: randomId(), cycle_id: cycle.id, work_value: figures.workValue, settlement: figures.settlement, figures_json: JSON.stringify(figures, (_, v) => (typeof v === 'bigint' ? v.toString() : v)), created_at: ctx.nowIso, created_by: ctx.user.id };
   insert(ctx, 'closures', row, { investorId: d.investorId });
   ctx.afterCommit?.push('backup:after-tasfya');
@@ -396,6 +418,10 @@ export function reverseTasfya(ctx, closureId, reason) {
   const { cycle, d } = cycleForClose(ctx, cl.cycle_id);
   const next = ctx.q.get('SELECT id FROM cycles WHERE deposit_id = ? AND no = ?', d.id, cycle.no + 1);
   if (next && activeClosure(ctx, next.id)) fail('LATER_CYCLE_CLOSED', 409);
+  // Settlement money already paid or received belongs to this closure. Reopening it while those movements stand
+  // would let the same money be owed again (red-team RT-06): they must be reversed first, with their own reason.
+  const moved = netSum(ctx, "l.kind IN ('SETTLEMENT_PAYOUT','SETTLEMENT_REFUND') AND l.cycle_id = ?", cycle.id);
+  if (moved !== 0n) fail('SETTLEMENT_MOVEMENTS_EXIST', 409);
   insert(ctx, 'closure_reversals', { closure_id: closureId, reason, created_at: ctx.nowIso, created_by: ctx.user.id }, { investorId: d.investorId });
 }
 
@@ -427,7 +453,7 @@ export function obligations(ctx, pf = portfolio(ctx), { horizonMonths = 12 } = {
       if (c.state === 'awaiting_tasfya' || c.state === 'open') if (compareDates(c.endDate, horizonEnd) <= 0) items.push({ ...who, category: 'TASFYA_PENDING', cycleNo: c.no, cycleId: c.id, dueDate: c.endDate, amount: 0n, overdue: c.state === 'awaiting_tasfya' });
       if (c.settlement && c.settlement.outstanding !== 0n) {
         const pay = c.settlement.outstanding > 0n;
-        items.push({ ...who, category: pay ? 'SETTLEMENT_PAYABLE' : 'REFUND_RECEIVABLE', kind: pay ? 'SETTLEMENT_PAYOUT' : 'SETTLEMENT_REFUND', cycleNo: c.no, dueDate: c.closure.createdAt.slice(0, 10), amount: pay ? c.settlement.outstanding : -c.settlement.outstanding });
+        items.push({ ...who, category: pay ? 'SETTLEMENT_PAYABLE' : 'REFUND_RECEIVABLE', kind: pay ? 'SETTLEMENT_PAYOUT' : 'SETTLEMENT_REFUND', cycleNo: c.no, dueDate: businessDateOf(ctx, c.closure.createdAt), amount: pay ? c.settlement.outstanding : -c.settlement.outstanding });
       }
     }
     for (const w of d.withdrawals) if (w.outstanding > 0n) items.push({ ...who, category: 'CAPITAL_WITHDRAWAL', kind: 'CAPITAL_OUT', termChangeId: w.termChangeId, dueDate: w.dueDate, amount: w.outstanding, scheduled: !w.applied });
@@ -505,8 +531,10 @@ export function periodReport(ctx, from, to) {
     sums[k] = (sums[k] ?? 0n) + (r.kind === 'REVERSAL' ? -r.amount : r.amount);
   }
   const closures = ctx.q.all(`SELECT c.*, y.no, y.deposit_id, d.investor_id, i.name FROM closures c JOIN cycles y ON y.id = c.cycle_id JOIN deposits d ON d.id = y.deposit_id JOIN investors i ON i.id = d.investor_id
-    WHERE substr(c.created_at, 1, 10) BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM closure_reversals r WHERE r.closure_id = c.id) ORDER BY c.created_at`, from, to);
-  return { from, to, sums, closures: closures.map((c) => ({ id: c.id, investorName: c.name, cycleNo: Number(c.no), workValue: c.work_value, settlement: c.settlement, createdAt: c.created_at })) };
+    WHERE NOT EXISTS (SELECT 1 FROM closure_reversals r WHERE r.closure_id = c.id) ORDER BY c.created_at`)
+    .map((c) => ({ ...c, businessDate: businessDateOf(ctx, c.created_at) })) // the Cairo day of the closure, not the UTC day
+    .filter((c) => compareDates(c.businessDate, from) >= 0 && compareDates(c.businessDate, to) <= 0);
+  return { from, to, sums, closures: closures.map((c) => ({ id: c.id, investorName: c.name, cycleNo: Number(c.no), workValue: c.work_value, settlement: c.settlement, createdAt: c.created_at, businessDate: c.businessDate })) };
 }
 
 export function receipt(ctx, receiptNo) {

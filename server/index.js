@@ -6,6 +6,7 @@ import { loadConfig, loadKeys } from './config.js';
 import { openDb, migrate, SCHEMA_VERSION } from './db.js';
 import { createApp } from './app.js';
 import { createBackup, readState } from './backup.js';
+import { fileAnchor } from './anchor.js';
 import { todayIn } from '../shared/dates.js';
 
 const cfg = loadConfig();
@@ -48,7 +49,7 @@ const backupStatus = () => {
 
 let debounce = null;
 const app = createApp({
-  db, keys, tz: cfg.tz, secureCookies: cfg.secureCookies, backupStatus, runBackup,
+  db, keys, tz: cfg.tz, secureCookies: cfg.secureCookies, trustProxy: cfg.trustProxy, anchor: fileAnchor(cfg.anchorPath), backupStatus, runBackup,
   onEvent: (ev) => { if (ev.startsWith('backup:')) { clearTimeout(debounce); debounce = setTimeout(() => runBackup(ev.slice(7)), 60_000); } },
 });
 
@@ -57,7 +58,11 @@ let lastDaily = null;
 setInterval(() => {
   const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: cfg.tz, hour: '2-digit', hour12: false }).format(new Date()));
   const day = todayIn(cfg.tz);
-  if (hour === cfg.backupHourLocal && lastDaily !== day) { lastDaily = day; runBackup('daily'); }
+  if (hour === cfg.backupHourLocal && lastDaily !== day) {
+    lastDaily = day; runBackup('daily');
+    // stored replies of old write requests are only needed for retries: keep 30 days
+    db.prepare('DELETE FROM idempotency WHERE created_at < ?').run(new Date(Date.now() - 30 * 864e5).toISOString());
+  }
 }, 60_000).unref();
 if (!backupStatus().healthy) runBackup('startup');
 

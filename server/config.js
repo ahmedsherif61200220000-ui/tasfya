@@ -15,6 +15,8 @@ export function loadConfig(env = process.env) {
     host: env.HOST ?? '127.0.0.1', // behind a TLS reverse proxy / tunnel; never 0.0.0.0 without TLS in front
     port: Number(env.PORT ?? 8080),
     secureCookies: env.SECURE_COOKIES === '1',
+    trustProxy: env.TRUST_PROXY === '1', // only behind a reverse proxy that sets X-Forwarded-For (Caddy)
+    anchorPath: path.join(dataDir, 'audit-anchor.json'),
     tz: env.TZ_BUSINESS ?? 'Africa/Cairo',
     backupHourLocal: Number(env.BACKUP_HOUR ?? 3),
   };
