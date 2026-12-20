@@ -1,7 +1,7 @@
 // Service worker: caches only the app shell (code, styles, icons) so the app opens without internet.
 // Financial data is NEVER cached here: it is kept by the app itself, encrypted with the local PIN.
 const VERSION = 'shell-dev'; // the build writes a fingerprint of all the files here
-const SHELL = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png',
+const SHELL = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png',
   ...['boot', 'app', 'api', 'config', 'ui', 'store', 'vault', 'setup', 'views', 'texts', 'xlsx', 'xlsx-read', 'import-view'].map((f) => `js/${f}.js`),
   ...['money', 'dates', 'accounting', 'import', 'codes'].map((f) => `shared/${f}.js`)];
 
