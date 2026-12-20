@@ -43,6 +43,7 @@ export function createApp({ driver, keys, clock = () => new Date(), tz = 'Africa
     ['GET', '/api/sessions', R, async (c) => ({ sessions: await A.listSessions(c) })],
     ['POST', `/api/sessions/${id}/revoke`, W, (c, b, [s]) => done(A.revokeSession(c, s))],
     ['POST', '/api/names-check', W, (c, b) => done(D.setNamesCheck(c, b.check))],
+    ['POST', '/api/names-check/reset', W, (c, b) => D.resetNamesCheck(c, b)],
     ['PATCH', '/api/settings', W, (c, b) => done(D.changeSettings(c, b))],
 
     ['GET', '/api/dashboard', R, async (c) => ({ ...await V.dashboard(c), backup: await B.backupStatus(c.q, c.now) })],

@@ -141,7 +141,7 @@ export const INST_STATUS = { paid: 'مدفوع', partial: 'مدفوع جزئيا
 export const AUDIT_ACTION = {
   LOGIN: 'تسجيل دخول', LOGIN_FAILED: 'محاولة دخول فاشلة', LOGOUT: 'تسجيل خروج', CREATE: 'إنشاء', INVESTOR_CREATE: 'إضافة مستثمر',
   INVESTOR_UPDATE: 'تعديل بيانات مستثمر', INVESTOR_ARCHIVE: 'أرشفة مستثمر', INVESTOR_UNARCHIVE: 'إلغاء أرشفة', SESSION_REVOKE: 'إلغاء جلسة',
-  PASSWORD_CHANGE: 'تغيير كلمة المرور', SETTING_CHANGE: 'تغيير إعداد', USER_CREATE: 'إنشاء مستخدم', TOTP_RESET: 'إعادة ضبط رمز التحقق',
+  PASSWORD_CHANGE: 'تغيير كلمة المرور', SETTING_CHANGE: 'تغيير إعداد', USER_CREATE: 'إنشاء مستخدم', TOTP_RESET: 'إعادة ضبط رمز التحقق', NAMES_KEY_RESET: 'رمز أسماء جديد (ضاع القديم)',
   PASSWORD_RESET: 'إعادة ضبط كلمة المرور', RESTORE: 'استعادة نسخة احتياطية', USER_STATUS: 'تغيير حالة مستخدم', SESSIONS_REVOKE_ALL: 'إلغاء كل الجلسات',
   EXPORT: 'تصدير بيانات', IMPORT: 'استيراد من Excel', EXPENSE_CREATE: 'إضافة مصروف شهري', EXPENSE_UPDATE: 'تعديل مصروف شهري',
   ACCOUNT_RECOVERY: 'استرداد حساب برمز الاسترداد', RECOVERY_CODE_WRONG: 'رمز استرداد خاطئ',

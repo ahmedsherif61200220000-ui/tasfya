@@ -121,27 +121,53 @@ async function namesScreen(session) {
         const secret = await codeToSecret(await typedCode(code, 'names'), 'names');
         if (!await vault.checkSecret(secret, settings.namesCheck)) throw problem(errorText('NAMES_CODE_WRONG'));
         code.value = ''; await next(secret);
-      })));
+      })), session.user.role === 'admin' ? link('ضاع رمز الأسماء؟ اعمل رمزاً جديداً', () => newNamesScreen(session, next)) : null);
   }
   if (session.user.role !== 'admin') return show(h('div', { class: 'card warn' }, 'يجب أن يفتح المسؤول التطبيق أولاً ليختار رمز الأسماء.'), link('رجوع', loginScreen));
   // first phone of a new installation: the code is created here, on the phone, and never leaves it except on paper
   const secret = crypto.getRandomValues(new Uint8Array(SECRET_BYTES));
   const text = await secretToCode(secret, 'names');
+  showNewCode(secret, text, async (check) => {
+    try { await api.post('/api/names-check', { check }); } catch (e) {
+      if (e.code === 'NAMES_KEY_EXISTS') { toast(errorText(e.code), 7000); return namesScreen(session); } // the other admin was quicker
+      throw e;
+    }
+    await next(secret);
+  });
+}
+
+/** Shows a new names code until it has been typed back from the paper; then save(check) stores it. */
+function showNewCode(secret, text, save, extra = null) {
   const again = codeBox('اكتب الرمز للتأكيد');
   again.onpaste = (e) => { e.preventDefault(); toast('اكتبه بيدك من الورقة، حتى نتأكد أنه مكتوب صحيحاً.', 5000); };
   show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
-    h('p', {}, h('strong', {}, 'اكتب هذا الرمز على ورقتين، واحدة مع كل مسؤول:')),
+    extra,
+    h('p', {}, h('strong', {}, 'اكتب هذا الرمز الآن بالقلم على ورقتين، واحدة مع كل مسؤول. لن يظهر مرة أخرى، ولا يمكن لأحد استرجاعه:')),
     h('p', { class: 'num code center' }, text),
     h('p', { class: 'small' }, 'به فقط تُقرأ أسماء المستثمرين وأرقامهم. لو ضاع من الورق ومن الهاتفين معاً فلا يمكن لأحد استرجاع الأسماء (المبالغ لا تتأثر). ستحتاجه على الهاتف الثاني.'),
     form([field('اكتبه من الورقة للتأكيد', again)], 'كتبته على الورق', async () => {
       let typed = null; try { typed = await codeToSecret(again.value, 'names'); } catch { /* below */ }
       if (!typed || typed.some((b, i) => b !== secret[i])) throw problem('ما كتبته لا يطابق الرمز الظاهر. راجع الورقة.');
-      try { await api.post('/api/names-check', { check: await vault.makeCheck(secret) }); } catch (e) {
-        if (e.code === 'NAMES_KEY_EXISTS') { toast(errorText(e.code), 7000); return namesScreen(session); } // the other admin was quicker
-        throw e;
-      }
-      await next(secret);
+      await save(await vault.makeCheck(secret));
     })));
+}
+
+/** The names code is lost: the paper recovery code allows a new one. Names written with the old one become unreadable. */
+function newNamesScreen(session, next) {
+  const code = codeBox('رمز الاسترداد');
+  show(h('h1', { class: 'center' }, 'رمز أسماء جديد'), h('div', { class: 'card warn' },
+    h('p', {}, 'استخدم هذا فقط لو رمز الأسماء ضاع ولا يوجد عند أي مسؤول.'),
+    h('ul', {}, h('li', {}, 'الأسماء والأرقام والملاحظات المكتوبة بالرمز القديم لن تُقرأ بعد الآن. المبالغ والحسابات لا تتأثر، وتقدر تكتب الأسماء من جديد من "تعديل".'),
+      h('li', {}, 'كل الأجهزة الأخرى ستخرج من البرنامج، وتحتاج إلى الرمز الجديد عند الدخول.'))),
+  h('div', { class: 'card' }, form([field('رمز الاسترداد', code, 'من الورقة')], 'متابعة', async () => {
+    const recoveryCode = await typedCode(code, 'recovery');
+    const secret = crypto.getRandomValues(new Uint8Array(SECRET_BYTES));
+    showNewCode(secret, await secretToCode(secret, 'names'), async (check) => {
+      const r = await api.post('/api/names-check/reset', { recoveryCode, check });
+      toast(r.investors ? `تم. ${r.investors} مستثمر يحتاج إلى كتابة اسمه من جديد.` : 'تم عمل رمز الأسماء الجديد.', 7000);
+      await next(secret);
+    }, h('p', { class: 'small' }, 'رمز الاسترداد صحيح الشكل. سيُحفظ الرمز الجديد بعد أن تكتبه هنا من الورقة.'));
+  })), link('رجوع', () => namesScreen(session)));
 }
 
 // ---------------------------------------------------------------- PIN

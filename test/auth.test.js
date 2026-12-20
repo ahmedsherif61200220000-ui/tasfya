@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { env, E, ORIGIN } from './helpers.js';
 import { openBackup } from '../server/backup.js';
+import { verifyAuditChain, verifyRowsAgainstAudit } from '../server/audit.js';
 
 const err = (r, status, code) => { assert.equal(r.data?.error, code, `${r.status} ${JSON.stringify(r.data)}`); assert.equal(r.status, status); };
 const ok = (r) => { assert.equal(r.status, 200, JSON.stringify(r.data)); return r.data; };
@@ -105,4 +106,19 @@ test('names check: stored once, never replaced', async () => {
   const { a } = await env();
   ok(await a('POST', '/api/names-check', { body: { check: 'e1.' + 'A'.repeat(90) } }));
   err(await a('POST', '/api/names-check', { body: { check: 'e1.' + 'B'.repeat(90) } }), 409, 'NAMES_KEY_EXISTS');
+});
+test('names code lost: a new one needs the paper recovery code, and every other phone must log in again', async () => {
+  const { t, a, b } = await env();
+  ok(await a('POST', '/api/names-check', { body: { check: 'e1.' + 'A'.repeat(90) } }));
+  const other = await t.login('ahmed', 'tablet');
+  const reset = (who, recoveryCode, check = 'e1.' + 'C'.repeat(90)) => who('POST', '/api/names-check/reset', { body: { recoveryCode, check } });
+  err(await reset(a, 'AAAA-'.repeat(9)), 401, 'RECOVERY_CODE_WRONG');
+  err(await reset(a, t.recoveryCode, 'plain text'), 400, 'NOT_ENCRYPTED');
+  ok(await a('GET', '/api/me'), 'nothing changed yet');
+  const r = ok(await reset(a, t.recoveryCode)); assert.equal(typeof r.investors, 'number');
+  ok(await a('GET', '/api/me'), 'this phone goes on');
+  assert.equal((await t.q.get("SELECT value FROM tasfya.settings WHERE key = 'namesCheck'")).value, 'e1.' + 'C'.repeat(90), 'with the new check');
+  for (const gone of [b, other]) err(await gone('GET', '/api/me'), 401, 'UNAUTHENTICATED');
+  const log = await t.q.all("SELECT action FROM tasfya.audit_log WHERE action = 'NAMES_KEY_RESET'"); assert.equal(log.length, 1);
+  assert.ok((await verifyAuditChain(t.q, t.keys.audit)).ok && (await verifyRowsAgainstAudit(t.q, t.keys.audit)).ok, 'backups still pass their checks');
 });

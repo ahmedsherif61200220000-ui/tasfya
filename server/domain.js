@@ -9,6 +9,7 @@ import {
   cycleInstallments, cycleOrdinary, computeTasfya, settlementOutstanding, checkSettlementMovement, validateDepositTerms,
   checkWithdrawal, monthIndex, RuleError, WITHDRAW,
 } from '../shared/accounting.js';
+import { checkRecovery } from './auth.js';
 import { fail, loadBook, loadExpenses, investorSnapshot, getInvestorRow, getSettings, paidMap, movesOf, sumOf, cyclesOf, depositStatus, businessDateOf } from './book.js';
 
 // ---------------------------------------------------------------- input checks
@@ -305,6 +306,23 @@ export async function changeSettings(ctx, body) {
 export async function setNamesCheck(ctx, check) {
   if ((await getSettings(ctx)).namesCheck) fail('NAMES_KEY_EXISTS', 409);
   await setSetting(ctx, 'namesCheck', sealed(check));
+}
+
+/**
+ * The names code was lost: with the paper RECOVERY code an admin replaces the check by one made with a new names code.
+ * Names written with the old code can no longer be read (amounts are not affected); they can be typed again.
+ * Every other phone is logged out, so that no phone goes on writing with the old code: each one asks for the new code.
+ * Returns {error} instead of throwing when the recovery code is wrong, so that the failed attempt is still recorded.
+ */
+export async function resetNamesCheck(ctx, { recoveryCode, check }) {
+  const bad = await checkRecovery(ctx, recoveryCode);
+  if (bad) return bad;
+  const value = sealed(check);
+  const investors = Number((await ctx.q.get('SELECT COUNT(*)::bigint AS n FROM tasfya.investors')).n);
+  await setSetting(ctx, 'namesCheck', value);
+  const out = await ctx.q.run('UPDATE tasfya.sessions SET revoked_at = $1, revoked_by = $2 WHERE id <> $3 AND revoked_at IS NULL', ctx.nowIso, 'names-reset', ctx.session.id);
+  ctx.w.audit({ action: 'NAMES_KEY_RESET', entityType: 'settings', entityId: 'namesCheck', reason: `investors=${investors} sessions_logged_out=${out.changes}` });
+  return { ok: true, investors };
 }
 
 // ---------------------------------------------------------------- Excel import (D-15)
