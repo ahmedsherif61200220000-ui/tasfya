@@ -12,7 +12,7 @@ export function init(o) { show = o.show; finish = o.finish; }
 
 const TITLE = 'إدارة الأموال والتصفية';
 const ltr = (attrs) => h('input', { class: 'num', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', autocomplete: 'off', ...attrs });
-const codeBox = (label) => h('textarea', { class: 'num code', rows: 2, maxlength: 80, autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false', 'aria-label': label });
+const codeBox = (label) => h('textarea', { class: 'num code', rows: 2, maxlength: 80, autocapitalize: 'characters', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', 'data-form-type': 'other', 'aria-label': label }); // no keyboard suggestions or autofill over the box
 const link = (text, onclick) => h('button', { type: 'button', class: 'ghost block', onclick }, text);
 
 /** A form that shows its own errors and cannot be sent twice. */
