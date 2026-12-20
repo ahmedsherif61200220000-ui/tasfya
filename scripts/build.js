@@ -16,7 +16,7 @@ const edit = (file, from, to) => {
   if (s.split(from).length !== 2) throw new Error(`${file}: "${from}" must appear exactly once`);
   fs.writeFileSync(p, s.replace(from, () => to));
 };
-if (api) { edit('js/config.js', "API = ''", `API = '${api}'`); edit('index.html', "connect-src 'self'", `connect-src ${new URL(api).origin}`); }
+if (api) { edit('js/config.js', "API = ''", `API = '${api}'`); edit('index.html', "connect-src 'self'", `connect-src 'self' ${new URL(api).origin}`); }
 
 const files = fs.readdirSync(dist, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.relative(dist, path.join(e.parentPath, e.name)).replaceAll('\\', '/')).sort();
 // every script must be in the offline shell, or the app would not open without internet
