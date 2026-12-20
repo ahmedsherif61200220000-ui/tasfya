@@ -136,18 +136,21 @@ async function namesScreen(session) {
   });
 }
 
-/** Shows a new names code until it has been typed back from the paper; then save(check) stores it. */
+/** Shows a new names code; once the admin says it is on paper (a copy button is offered too), save(check) stores it. */
 function showNewCode(secret, text, save, extra = null) {
-  const again = codeBox('اكتب الرمز للتأكيد');
-  again.onpaste = (e) => { e.preventDefault(); toast('اكتبه بيدك من الورقة، حتى نتأكد أنه مكتوب صحيحاً.', 5000); };
+  const onPaper = h('input', { type: 'checkbox', id: 'onpaper' });
+  const copy = async () => {
+    await navigator.clipboard.writeText(text); toast('تم نسخ الرمز. سيُمسح من الحافظة بعد دقيقة.', 5000);
+    setTimeout(() => navigator.clipboard.writeText('').catch(() => {}), 60_000);
+  };
   show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
     extra,
     h('p', {}, h('strong', {}, 'اكتب هذا الرمز الآن بالقلم على ورقتين، واحدة مع كل مسؤول. لن يظهر مرة أخرى، ولا يمكن لأحد استرجاعه:')),
     h('p', { class: 'num code center' }, text),
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'block', onclick: () => copy().catch(() => toast('لم يمكن النسخ. اكتبه من الشاشة.')) }, 'نسخ الرمز')),
     h('p', { class: 'small' }, 'به فقط تُقرأ أسماء المستثمرين وأرقامهم. لو ضاع من الورق ومن الهاتفين معاً فلا يمكن لأحد استرجاع الأسماء (المبالغ لا تتأثر). ستحتاجه على الهاتف الثاني.'),
-    form([field('اكتبه من الورقة للتأكيد', again)], 'كتبته على الورق', async () => {
-      let typed = null; try { typed = await codeToSecret(again.value, 'names'); } catch { /* below */ }
-      if (!typed || typed.some((b, i) => b !== secret[i])) throw problem('ما كتبته لا يطابق الرمز الظاهر. راجع الورقة.');
+    form([h('label', { class: 'row', for: 'onpaper' }, h('span', {}, 'كتبت الرمز على ورقة، وراجعته حرفاً حرفاً'), onPaper)], 'متابعة', async () => {
+      if (!onPaper.checked) throw problem('اكتب الرمز على ورقة أولاً، ثم ضع العلامة.');
       await save(await vault.makeCheck(secret));
     })));
 }
