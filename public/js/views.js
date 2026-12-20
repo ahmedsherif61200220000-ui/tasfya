@@ -5,7 +5,7 @@ import * as store from './store.js';
 import { pinProblem } from './setup.js';
 import { h, frag, money, rate, num, dateText, dateTimeText, toast, showError, dialog, confirmBox, askReason, amountInput, whatsappLink, plainMoney, field, chips, prefs, monthText, profitText, digitsInput, totpInput } from './ui.js';
 import { KIND, PAYOUT, CYCLE_STATE, DEPOSIT_STATUS, INST_STATUS, AUDIT_ACTION, ENTITY, errorText, noteText } from './texts.js';
-import { parseRate, monthlyProfit, formatMoney, normalizeDigits } from '../shared/money.js';
+import { parseRate, monthlyProfit, formatMoney, normalizeDigits, principalFromProfit, capitalChoices } from '../shared/money.js';
 import { addMonths } from '../shared/dates.js';
 import { buildCycles, cycleInstallments } from '../shared/accounting.js';
 import { nameKey } from '../shared/import.js';
@@ -232,6 +232,23 @@ function ledgerList(entries, refresh) {
 // ======================================================================== Deposits & term changes
 async function newDepositDialog(inv) {
   const amount = amountInput({ placeholder: '100000' });
+  // when only the monthly profit is known, the capital is worked out from it (and shown before anything is saved)
+  const profitIn = amountInput({ placeholder: '1600' });
+  let mode = 'principal', picked = null; // picked: the capital chosen among the offered ones
+  const modeBox = h('div'), choiceBox = h('div');
+  const amountRow = field('المبلغ', amount), profitRow = h('div', {}, field('الربح الشهري', profitIn, 'رأس المال يُحسب منه ومن النسبة'), choiceBox);
+  const setMode = (m) => { mode = m; amountRow.hidden = m !== 'principal'; profitRow.hidden = m !== 'profit'; modeBox.replaceChildren(chips([['principal', 'أعرف رأس المال'], ['profit', 'أعرف الربح الشهري بس']], m, setMode)); preview(); };
+  /** The capital to record, and when it comes from the profit, the range of capitals giving that same profit. */
+  const capital = () => {
+    if (mode === 'principal') return { principal: amount.getPiasters() };
+    const profit = profitIn.getPiasters(), ratePpm = parseRate(rateIn.value);
+    const r = principalFromProfit(profit, ratePpm), options = capitalChoices(profit, ratePpm);
+    if (!options.some((o) => o.principal === picked)) picked = r.principal;
+    choiceBox.replaceChildren(h('label', {}, 'رأس المال'), chips(options.map((o) => [o.principal.toString(), [formatMoney(o.principal), ' (ربح ', formatMoney(o.profit), o.exact ? ' بالظبط)' : ')']]), picked.toString(), (v) => { picked = BigInt(v); preview(); }));
+    amount.input.value = (picked / 100n).toString(); amount.input.dispatchEvent(new Event('input'));
+    return picked === r.principal ? { ...r, fromProfit: true } : { principal: picked, fromProfit: true, rounded: true };
+  };
+  const rangeNote = (c) => c.rounded ? h('div', {}, 'رأس المال المختار: ', h('strong', {}, money(c.principal)), h('span', { class: 'small' }, ' — الربح يُحسب منه، وليس الرقم الذي كتبته')) : c.fromProfit ? h('div', {}, 'رأس المال المحسوب: ', h('strong', {}, money(c.principal)), c.min === c.max ? '' : h('span', { class: 'small' }, ' (أي مبلغ من ', money(c.min), ' إلى ', money(c.max), ' يعطي نفس الربح. لو تعرف المبلغ الحقيقي اختر "أعرف رأس المال")')) : null;
   const rateIn = h('input', { class: 'amount', inputmode: 'decimal', value: '1.6' });
   const rateChips = h('div', { class: 'chips' }, ['1.6', '3.2'].map((v) => h('button', { type: 'button', onclick: () => { rateIn.value = v; preview(); } }, v + '%')));
   const start = h('input', { type: 'date', value: session.today });
@@ -243,25 +260,26 @@ async function newDepositDialog(inv) {
   const err = h('p', { class: 'error', hidden: true });
   const preview = () => {
     try {
-      const deposit = { principal: amount.getPiasters(), ratePpm: parseRate(rateIn.value), startDate: start.value, payout: payout.value, tasfyaMonths: Number(tasfya.value) };
+      const cap = capital();
+      const deposit = { principal: cap.principal, ratePpm: parseRate(rateIn.value), startDate: start.value, payout: payout.value, tasfyaMonths: Number(tasfya.value) };
       const monthly = monthlyProfit(deposit.principal, deposit.ratePpm);
       const [c] = buildCycles(deposit, { until: start.value }), [first] = cycleInstallments(c, deposit, session.payoutDay);
-      out.replaceChildren('الربح الشهري: ', money(monthly), ' · لمدة الدورة: ', money(monthly * BigInt(c.months)), h('br'), 'أول شهر ربح: ', monthText(c.startDate.slice(0, 7)), ' · أول صرف: ', dateText(first.dueDate), h('br'), 'أول تصفية بعد: ', dateText(c.lastDay));
-    } catch { out.replaceChildren('أدخل المبلغ والنسبة لرؤية الحساب.'); }
+      out.replaceChildren(...(cap.fromProfit ? [rangeNote(cap)] : []), 'الربح الشهري: ', money(monthly), ' · لمدة الدورة: ', money(monthly * BigInt(c.months)), h('br'), 'أول شهر ربح: ', monthText(c.startDate.slice(0, 7)), ' · أول صرف: ', dateText(first.dueDate), h('br'), 'أول تصفية بعد: ', dateText(c.lastDay));
+    } catch (e) { if (mode === 'profit') choiceBox.replaceChildren(); out.replaceChildren(mode === 'profit' && /^PROFIT_/.test(e.code ?? '') ? errorText(e.code) : mode === 'profit' ? 'أدخل الربح الشهري والنسبة لرؤية رأس المال.' : 'أدخل المبلغ والنسبة لرؤية الحساب.'); }
   };
-  for (const el of [amount.input, rateIn, start, tasfya, payout]) el.addEventListener('input', preview);
-  preview();
+  for (const el of [amount.input, profitIn.input, rateIn, start, tasfya, payout]) el.addEventListener('input', preview);
+  setMode('principal');
   let ok = false;
   await dialog(`إيداع جديد — ${inv.name}`, h('div', {},
-    field('المبلغ', amount), field('النسبة الشهرية %', h('div', {}, rateIn, rateChips)), field('تاريخ الإيداع', start, 'الربح يبدأ من أول الشهر التالي'),
+    modeBox, amountRow, profitRow, field('النسبة الشهرية %', h('div', {}, rateIn, rateChips)), field('تاريخ الإيداع', start, 'الربح يبدأ من أول الشهر التالي'),
     field('صرف الأرباح', payout), field('التصفية', tasfya), field('طريقة الاستلام', method), field('ملاحظة', note, 'اختياري'), out, err), [
     { label: 'رجوع', value: null },
     { label: 'متابعة', class: 'primary', validate: async () => {
-      let p; try { p = amount.getPiasters(); parseRate(rateIn.value); } catch (e) { err.textContent = errorText(e.code ?? 'INVALID_AMOUNT'); err.hidden = false; return false; }
+      let p, cap; try { parseRate(rateIn.value); cap = capital(); p = cap.principal; } catch (e) { err.textContent = errorText(e.code ?? (mode === 'profit' ? 'PROFIT_INVALID' : 'INVALID_AMOUNT')); err.hidden = false; return false; }
       const sure = await confirmBox('تأكيد الإيداع', [h('p', {}, 'سيتم تسجيل استلام ', money(p), ' من ', h('strong', {}, inv.name)), h('p', {}, 'بنسبة ', h('span', { class: 'num' }, rateIn.value + '%'), ' شهرياً، بداية من ', dateText(start.value), '.'), out.cloneNode(true)]);
       if (!sure) return false;
       try {
-        const r = await api.post('/api/deposits', { investorId: inv.id, principal: p.toString(), ratePercent: rateIn.value, startDate: start.value, receivedDate: start.value > session.today ? session.today : start.value, payout: payout.value, tasfyaMonths: Number(tasfya.value), method: method.value, note: note.value || null });
+        const r = await api.post('/api/deposits', { investorId: inv.id, principal: p.toString(), ratePercent: rateIn.value, startDate: start.value, receivedDate: start.value > session.today ? session.today : start.value, payout: payout.value, tasfyaMonths: Number(tasfya.value), method: method.value, note: [note.value.trim(), cap.rounded ? 'رأس المال مختار قريباً من الربح الشهري المعروف' : cap.fromProfit ? 'رأس المال محسوب من الربح الشهري' : ''].filter(Boolean).join(' · ') || null });
         toast(`تم تسجيل الإيداع. إيصال رقم ${r.receiptNo}`); ok = true; return true;
       } catch (e) { err.textContent = errorText(e.code); err.hidden = false; return false; }
     } },

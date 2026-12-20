@@ -86,6 +86,45 @@ export function monthlyProfit(base, ratePpm) {
   return divRound(base * ratePpm, PPM * PIASTERS_PER_UNIT) * PIASTERS_PER_UNIT;
 }
 
+/**
+ * The other way round, for when only the monthly profit is known. Profits are rounded to the pound, so a range of
+ * capitals (in whole pounds) gives the same profit; the roundest one in that range is chosen (capitals are usually
+ * round numbers), the nearest to the exact quotient among equals. Throws PROFIT_INVALID / PROFIT_NO_PRINCIPAL.
+ * Returns { principal, min, max } in piasters; min === max when the profit allows only one capital.
+ */
+export function principalFromProfit(profit, ratePpm) {
+  if (typeof profit !== 'bigint' || profit <= 0n || profit % PIASTERS_PER_UNIT !== 0n) throw new MoneyError('PROFIT_INVALID');
+  if (typeof ratePpm !== 'bigint' || ratePpm <= 0n) throw new MoneyError('INVALID_RATE');
+  const q = profit / PIASTERS_PER_UNIT, ceil = (a, b) => (a + b - 1n) / b;
+  // whole pounds x whose rounded profit is q:  q*PPM - PPM/2 <= x*rate < q*PPM + PPM/2
+  const lo = ceil(q * PPM - PPM / 2n, ratePpm), hi = ceil(q * PPM + PPM / 2n, ratePpm) - 1n;
+  if (lo > hi) throw new MoneyError('PROFIT_NO_PRINCIPAL');
+  const exact = divRound(q * PPM, ratePpm);
+  let best = exact < lo ? lo : exact > hi ? hi : exact;
+  // a capital that gives the profit with nothing left over is the one meant; otherwise the roundest one
+  if ((q * PPM) % ratePpm !== 0n) for (const step of [100000n, 10000n, 5000n, 1000n, 500n, 100n, 50n, 10n]) {
+    const below = (best / step) * step, above = below + step;
+    const fits = [below, above].filter((x) => x >= lo && x <= hi && x > 0n);
+    if (fits.length) { best = fits.sort((a, b) => Number((a > exact ? a - exact : exact - a) - (b > exact ? b - exact : exact - b)))[0]; break; }
+  }
+  const p = (x) => x * PIASTERS_PER_UNIT;
+  if (monthlyProfit(p(best), ratePpm) !== profit) throw new MoneyError('PROFIT_NO_PRINCIPAL'); // never expected; checked anyway
+  return { principal: p(best), min: p(lo), max: p(hi) };
+}
+
+/**
+ * Capitals to offer for a known monthly profit: the one giving exactly that profit, then the nearest round thousands
+ * (1,000 / 5,000 / 10,000), each with the profit it really gives. The admin chooses; the profit is always capital x rate.
+ */
+export function capitalChoices(profit, ratePpm) {
+  const exact = principalFromProfit(profit, ratePpm).principal, list = [exact];
+  for (const step of [1000n, 5000n, 10000n].map((x) => x * PIASTERS_PER_UNIT)) {
+    const near = divRound(exact, step) * step;
+    if (near > 0n && !list.includes(near)) list.push(near);
+  }
+  return list.map((principal) => ({ principal, profit: monthlyProfit(principal, ratePpm), exact: principal === exact }));
+}
+
 export class MoneyError extends Error {
   constructor(code) { super(code); this.code = code; }
 }

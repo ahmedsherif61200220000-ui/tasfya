@@ -2,7 +2,7 @@
 // rows; the server re-validates every amount, rate, date and count itself (importTerms).
 // One sheet row = one deposit. The date is the deposit date, or the START OF THE CURRENT CYCLE for an old deposit:
 // older history stays outside the system (D-15), so an imported deposit never needs past Tasfya closures.
-import { normalizeDigits, parseMoney, parseRate } from './money.js';
+import { normalizeDigits, parseMoney, parseRate, principalFromProfit, monthlyProfit, formatMoney } from './money.js';
 import { isValidDate, compareDates, fmt } from './dates.js';
 import { validateDepositTerms, buildCycles, cycleInstallments, PAYOUT } from './accounting.js';
 
@@ -14,6 +14,7 @@ export const IMPORT_COLUMNS = [
   { key: 'phone', title: 'الهاتف', match: ['هاتف', 'موبايل', 'محمول', 'جوال', 'phone', 'mobile'] },
   { key: 'investorNotes', title: 'ملاحظات المستثمر', match: ['ملاحظاتالمستثمر'] },
   { key: 'amount', title: 'المبلغ', required: true, match: ['مبلغ', 'راسالمال', 'amount', 'principal'] },
+  { key: 'monthlyProfit', title: 'الربح الشهري (لو المبلغ غير معروف)', match: ['ربحالشهري', 'ربحشهري', 'مسحوبات', 'مسحوب', 'ربح', 'profit'] },
   { key: 'rate', title: 'النسبة الشهرية %', required: true, match: ['نسبه', 'rate'] },
   { key: 'startDate', title: 'تاريخ الإيداع أو بداية الدورة الحالية', required: true, match: ['تاريخ', 'date'] },
   { key: 'payout', title: 'الصرف (شهري/سنوي)', required: true, match: ['صرف', 'payout'] },
@@ -35,7 +36,8 @@ export function mapHeader(headerRow) {
     const idx = headerRow.findIndex((h, i) => !used.has(i) && col.match.some((m) => normHeader(h).includes(m)));
     if (idx >= 0) { map[col.key] = idx; used.add(idx); }
   }
-  const missing = IMPORT_COLUMNS.filter((c) => c.required && map[c.key] === undefined).map((c) => c.title);
+  // the capital can be worked out from the monthly profit
+  const missing = IMPORT_COLUMNS.filter((c) => c.required && map[c.key] === undefined && !(c.key === 'amount' && map.monthlyProfit !== undefined)).map((c) => c.title);
   return { map, missing };
 }
 
@@ -50,9 +52,31 @@ export function sheetToRows(matrix) {
     if (!r.some((c) => String(c ?? '').trim() !== '')) continue; // blank lines are skipped
     const raw = { rowNo: i + 1 };
     for (const [k, idx] of Object.entries(map)) raw[k] = String(r[idx] ?? '').trim();
-    rows.push(raw);
+    rows.push(withAmount(raw));
   }
   return { rows, missing };
+}
+
+/**
+ * A row with the monthly profit and no amount gets its amount here, on the phone, before anything is checked or sent:
+ * the server receives an ordinary amount. With both, they must agree. The deposit note says where the amount came from.
+ */
+export function withAmount(raw) {
+  const profitText = cleanNumber(normalizeDigits(raw.monthlyProfit ?? ''), 2);
+  if (!profitText) return raw;
+  let profit = null, ratePpm = null;
+  try { profit = parseMoney(profitText); } catch { return { ...raw, profitError: 'PROFIT_INVALID' }; }
+  try { ratePpm = parseRate(cleanNumber(normalizeDigits(raw.rate ?? '').replace(/[%٪]/g, ''), 4)); } catch { return raw; } // the rate's own error is reported
+  if (raw.amount) {
+    let given = null; try { given = parseMoney(cleanNumber(normalizeDigits(raw.amount), 2)); } catch { return raw; }
+    return monthlyProfit(given, ratePpm) === profit ? raw : { ...raw, profitError: 'PROFIT_MISMATCH' };
+  }
+  try {
+    const { principal, min, max } = principalFromProfit(profit, ratePpm);
+    const pounds = (x) => formatMoney(x);
+    const note = 'رأس المال محسوب من الربح الشهري' + (min === max ? '' : ` (أي مبلغ من ${pounds(min)} إلى ${pounds(max)} يعطي نفس الربح)`);
+    return { ...raw, amount: (principal / 100n).toString(), amountFromProfit: true, depositNote: [raw.depositNote, note].filter(Boolean).join(' · ') };
+  } catch (e) { return { ...raw, profitError: e.code ?? 'PROFIT_INVALID' }; }
 }
 
 /** Excel stores numbers as binary doubles ("1.6000000000000001"); reduce to the decimals that can be meant. */
@@ -152,7 +176,8 @@ export function normalizeImportRow(raw, opts) {
   const depositNote = String(raw.depositNote ?? '').trim() || null;
   if (depositNote && depositNote.length > 500) err('depositNote', 'INVALID_NOTE');
   const terms = importTerms(raw, opts);
-  errors.push(...terms.errors);
+  if (raw.profitError) err('monthlyProfit', raw.profitError);
+  errors.push(...terms.errors.filter((e) => !(raw.profitError && e.field === 'amount')));
   if (errors.length) return { value: null, errors };
   return { errors, value: { rowNo: Number.isSafeInteger(raw.rowNo) ? raw.rowNo : null, name, phone, investorNotes, depositNote, ...terms.value } };
 }
