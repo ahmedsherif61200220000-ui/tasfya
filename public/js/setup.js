@@ -4,7 +4,7 @@ import * as api from './api.js';
 import * as store from './store.js';
 import * as vault from './vault.js';
 import { h, toast, field, digitsInput, totpInput } from './ui.js';
-import { errorText, codeText } from './texts.js';
+import { errorText, codeText, clockText } from './texts.js';
 import { secretToCode, codeToSecret, codeProblem, cleanCode, SECRET_BYTES } from '../shared/codes.js';
 
 let show, finish; // given by app.js
@@ -32,6 +32,17 @@ async function typedCode(box, kind) {
   return cleanCode(box.value);
 }
 
+/** Compares this device's clock with the web server's, and shows a warning on the screen if it is wrong. */
+function clockWarning() {
+  const card = h('div', { class: 'card warn', role: 'alert', hidden: true });
+  (async () => {
+    const before = Date.now(), r = await fetch('manifest.webmanifest', { method: 'HEAD', cache: 'no-store' });
+    const text = clockText((before + Date.now()) / 2 - Date.parse(r.headers.get('date'))); // NaN without the header: no warning
+    if (text) { card.textContent = text; card.hidden = false; }
+  })().catch(() => {}); // offline: nothing to compare with
+  return card;
+}
+
 // ---------------------------------------------------------------- login
 export function loginScreen() {
   store.lock(); vault.lock(); api.setToken(null);
@@ -39,7 +50,7 @@ export function loginScreen() {
   const pass = h('input', { type: 'password', autocomplete: 'current-password' });
   const code = totpInput();
   const device = h('input', { value: localStorage.getItem('device-label') ?? '', placeholder: 'مثال: هاتف أحمد', maxlength: 60 });
-  show(h('h1', { class: 'center' }, TITLE), h('div', { class: 'card' }, form(
+  show(h('h1', { class: 'center' }, TITLE), clockWarning(), h('div', { class: 'card' }, form(
     [field('اسم المستخدم', user), field('كلمة المرور', pass), field('رمز التحقق', code, 'من تطبيق المصادقة'), field('اسم هذا الجهاز', device)], 'دخول', async () => {
       if (code.value.length !== 6) throw problem(errorText('TOTP_LENGTH')); // not sent: it would count as a wrong attempt
       localStorage.setItem('device-label', device.value);
@@ -74,7 +85,7 @@ function accountScreen(mode) {
 }
 function totpScreen(r) {
   const key = r.totpKey.match(/.{4}/g).join(' ');
-  show(h('h1', { class: 'center' }, 'اربط تطبيق المصادقة'), h('div', { class: 'card' },
+  show(h('h1', { class: 'center' }, 'اربط تطبيق المصادقة'), clockWarning(), h('div', { class: 'card' },
     h('p', {}, 'الحساب ', h('strong', { class: 'num' }, r.username), ' جاهز. أضف هذا المفتاح إلى تطبيق المصادقة الآن، فلن يظهر مرة أخرى:'),
     h('p', { class: 'num code center' }, key),
     h('div', { class: 'actions' },

@@ -112,6 +112,13 @@ export const ERRORS = {
   APPEND_ONLY: 'لا يمكن تعديل السجلات المحاسبية.',
   INVALID_SETTING: 'قيمة غير صحيحة.',
 };
+/** The authenticator's codes depend on the clock: null when it is right, otherwise what to do. off: milliseconds ahead. */
+export function clockText(off) {
+  const min = Math.round(Math.abs(off) / 60e3);
+  if (!(Math.abs(off) > 45e3)) return null;
+  const size = min >= 60 ? `حوالي ${Math.round(min / 60)} ساعة` : min >= 1 ? `حوالي ${min} دقيقة` : 'أقل من دقيقة';
+  return `ساعة هذا الجهاز ${off > 0 ? 'متقدمة' : 'متأخرة'} (${size}). لو تطبيق المصادقة على نفس الجهاز فلن تُقبل رموزه. من إعدادات الجهاز ← التاريخ والوقت، شغّل "ضبط الوقت تلقائياً"، ثم افتح التطبيق من جديد.`;
+}
 /** A paper code that cannot be right, whatever the server says. kind: the code that was asked for. */
 export const codeText = (p, kind) => ({
   CODE_LENGTH: `الرمز ٣٦ حرفاً ورقماً (٩ مجموعات، في كل مجموعة ٤)، والمكتوب ${p.typed}. راجع الورقة.`,
