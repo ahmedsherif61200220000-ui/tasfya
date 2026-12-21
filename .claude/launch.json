@@ -1,7 +1,34 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "tasfya-demo", "runtimeExecutable": "node", "runtimeArgs": ["server/dev.js"], "port": 8090 },
-    { "name": "tasfya-empty", "runtimeExecutable": "node", "runtimeArgs": ["server/dev.js", "--empty"], "port": 8091, "env": { "PORT": "8091" } }
+    {
+      "name": "tasfya-demo",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "server/dev.js"
+      ],
+      "port": 8090
+    },
+    {
+      "name": "tasfya-empty",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "server/dev.js",
+        "--empty"
+      ],
+      "port": 8091,
+      "env": {
+        "PORT": "8091"
+      }
+    },
+    {
+      "name": "tasfya-dist",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "server/dev.js",
+        "--dist"
+      ],
+      "port": 8090
+    }
   ]
 }

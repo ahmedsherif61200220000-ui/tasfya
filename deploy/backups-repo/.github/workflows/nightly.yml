@@ -1,0 +1,44 @@
+# Every night: downloads the encrypted backup, checks its fingerprint, commits it here, then tells the app that the
+# copy is really saved. If any step fails GitHub sends an email, and after 36 hours the app itself shows a red warning.
+# Three times a day it also makes the server ask its database a small question, so that the free Supabase project is not paused.
+name: nightly backup
+on:
+  schedule:
+    - cron: '17 1 * * *'
+    - cron: '37 7,13,19 * * *'
+  workflow_dispatch:
+permissions: { contents: write }
+concurrency: { group: backup }
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      API_URL: ${{ vars.API_URL }}
+    steps:
+      - name: Keep the project awake
+        run: |
+          code=$(curl -sS --retry 4 --retry-all-errors --max-time 60 -o /dev/null -w '%{http_code}' -H 'x-session: keep-awake-00000000000000000000000000000000' "$API_URL/api/me")
+          test "$code" = 401
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event.schedule != '37 7,13,19 * * *'
+      - name: Download, check, commit, confirm
+        if: github.event.schedule != '37 7,13,19 * * *'
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          curl -sS --fail --retry 4 --retry-all-errors --max-time 120 -D "$tmp/headers" -o "$tmp/backup" -H "x-backup-token: $BACKUP_TOKEN" "$API_URL/api/backup/nightly"
+          want=$(tr -d '\r' < "$tmp/headers" | awk 'tolower($1)=="x-backup-sha256:" {print $2}' | tail -1)
+          have=$(sha256sum "$tmp/backup" | cut -d' ' -f1)
+          test -n "$want" && test "$want" = "$have"
+          dir=backups/$(date -u +%Y)
+          mkdir -p "$dir"
+          cp "$tmp/backup" "$dir/tasfya-$(date -u +%F).tsfy"
+          git config user.name 'Tasfya backup'
+          git config user.email 'backup@users.noreply.github.com'
+          git add backups
+          git commit -m "Backup $(date -u +%F)"
+          git push
+          curl -sS --fail --retry 4 --retry-all-errors --max-time 60 -o /dev/null -H "x-backup-token: $BACKUP_TOKEN" -H 'content-type: application/json' -d "{\"sha256\":\"$have\"}" "$API_URL/api/backup/nightly"

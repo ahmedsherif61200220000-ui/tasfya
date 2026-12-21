@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node server/dev.js",
+    "setup": "node scripts/setup.js",
     "test": "node --test --test-force-exit test/*.test.js"
   },
   "devDependencies": {
