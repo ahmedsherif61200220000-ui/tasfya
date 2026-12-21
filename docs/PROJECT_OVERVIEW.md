@@ -7,13 +7,13 @@
 ## التشغيل
 
 ```
-npm test                                   # كل الاختبارات
-node scripts/demo-seed.js                  # نسخة تجريبية بأسماء وهمية في data-demo/
-node --env-file=.env.demo server/index.js  # http://127.0.0.1:8090
-node scripts/demo-seed.js code admin1      # رمز التحقق التجريبي (بيانات الدخول في data-demo/DEMO_CREDENTIALS.json)
+npm ci --ignore-scripts
+npm test                 # كل الاختبارات
+npm start                # عرض تجريبي ببيانات وهمية: http://localhost:8090
+npm run setup            # تركيب أو تحديث النسخة الحقيقية (DEPLOY_AR.md)
 ```
 
-تثبيت حقيقي: `node server/cli.js init` ← `node server/cli.js add-user <user> <الاسم>` ← `npm start` خلف TLS. انظر `RELEASE_CHECKLIST.md`.
+بيانات الدخول التجريبية في `data-demo-v6/DEMO_CREDENTIALS.json`، ورمز التحقق: `node scripts/demo-seed.js code admin1`.
 
 ## الوثائق
 
@@ -29,4 +29,5 @@ node scripts/demo-seed.js code admin1      # رمز التحقق التجريب�
 | TEST_REPORT.md | الاختبارات المنفذة فعلاً |
 | PROGRESS.md / CHANGELOG.md / RELEASE_CHECKLIST.md | الحالة والخطوات القادمة |
 | USER_MANUAL_AR.md | دليل المستخدم |
+| DEPLOY_AR.md | التركيب والتحديث |
 | AGENTS.md | من فعل ماذا |

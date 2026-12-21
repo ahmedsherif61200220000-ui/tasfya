@@ -95,5 +95,12 @@ test('first set-up, then an update: the code must come back from the paper, secr
   const again = createSetup(options); await again.connect({ token: TOKEN });
   assert.deepEqual(await again.deploy({ ref: REF }), { done: true, update: true, app: ORIGIN + '/tasfya/' });
   assert.equal(secrets.length, 2);
+
+  // a lost project: a new one takes the old paper code, so the old backups still open there
+  secrets.length = 0; const rescue = createSetup(options); await rescue.connect({ token: TOKEN });
+  assert.deepEqual(await rescue.deploy({ ref: REF, existing: true }), { existing: true }, 'no new code is shown');
+  await assert.rejects(rescue.install({ typed: code.slice(0, -1) + (code.endsWith('A') ? 'B' : 'A') }), /غير صحيح/);
+  await rescue.install({ typed: code });
+  assert.equal(secrets[0].value, master.toString('hex'));
   server.close();
 });

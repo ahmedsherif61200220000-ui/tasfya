@@ -60,7 +60,7 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       const projects = await call('GET', '/v1/projects');
       return { projects: projects.map((p) => ({ ref: p.ref ?? p.id, name: p.name, region: p.region, status: p.status })) };
     },
-    async deploy({ ref }) {
+    async deploy({ ref, existing }) {
       if (!/^[a-z0-9]{10,40}$/.test(ref ?? '')) throw new Problem('اختر المشروع أولاً.');
       const p = (await call('GET', '/v1/projects')).find((x) => (x.ref ?? x.id) === ref);
       if (!p) throw new Problem('المشروع غير موجود.');
@@ -73,13 +73,15 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       await call('POST', `/v1/projects/${ref}/functions/deploy?slug=api`, form);
       s.deployed = true;
       if (s.update) { await answers(); await publish(); return { done: true, update: true, app: CONFIG.app }; }
+      // a replacement for a lost project: the old paper code must stay in use, or the old backups could not be opened
+      if ((s.existing = existing === true)) return { existing: true };
       s.master ??= crypto.randomBytes(20); // kept if the page asks again: the code already on paper stays valid
       return { code: (s.code ??= await secretToCode(new Uint8Array(s.master), 'recovery')) };
     },
     async install({ typed }) {
-      if (!s.deployed || !s.master) throw new Problem('ابدأ من الخطوة الأولى.');
+      if (!s.deployed || s.update || !(s.master || s.existing)) throw new Problem('ابدأ من الخطوة الأولى.');
       let bytes = null; try { bytes = await codeToSecret(typed, 'recovery'); } catch { /* below */ }
-      if (!bytes || !crypto.timingSafeEqual(Buffer.from(bytes), s.master)) throw new Problem('ما كتبته لا يطابق الرمز الظاهر. راجع الورقة حرفاً حرفاً.');
+      if (s.existing) { if (!bytes) throw new Problem('الرمز غير صحيح. راجعه من الورقة حرفاً حرفاً.'); s.master = Buffer.from(bytes); } else if (!bytes || !crypto.timingSafeEqual(Buffer.from(bytes), s.master)) throw new Problem('ما كتبته لا يطابق الرمز الظاهر. راجع الورقة حرفاً حرفاً.');
       const api = functionsUrl(s.ref);
       await github(['secret', 'set', 'BACKUP_TOKEN', '--repo', CONFIG.backupRepo], deriveKeys(s.master).backupToken);
       await github(['variable', 'set', 'API_URL', '--repo', CONFIG.backupRepo, '--body', api]);
@@ -103,10 +105,10 @@ const page = (nonce) => `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta ch
 <section class="card" id="s1"><h2>١. رمز الوصول من Supabase</h2>
 <p class="small">افتح <a href="https://supabase.com/dashboard/account/tokens" target="_blank" rel="noreferrer">صفحة رموز الوصول</a>، واضغط Generate new token، واختر أقصر مدة متاحة، ثم انسخه هنا. لا يُحفظ على الجهاز، وتقدر تمسحه من نفس الصفحة بعد ما نخلص.</p>
 <label for="token">رمز الوصول</label><input id="token" type="password" class="num" autocomplete="off"><p class="error" hidden></p><div class="actions"><button class="primary block" id="b1">متابعة</button></div></section>
-<section class="card" id="s2" hidden><h2>٢. المشروع</h2><p class="small">يُرفع الخادم إلى هذا المشروع. قد يستغرق دقيقة.</p><label for="ref">المشروع</label><select id="ref"></select><p class="error" hidden></p><div class="actions"><button class="primary block" id="b2">رفع الخادم</button></div></section>
-<section class="card" id="s3" hidden><h2>٣. رمز الاسترداد</h2><p><strong>اكتب هذا الرمز على ورقتين، واحفظ كل ورقة في مكان مختلف:</strong></p><p class="num code center" id="code"></p>
-<p class="small">يظهر هذه المرة فقط. به تُنشأ الحسابات، وتُفتح النسخ الاحتياطية، ويُستعاد الدخول لو ضاع الهاتف. لا تصوّره ولا ترسله لأحد.</p>
-<label for="typed">اكتبه من الورقة للتأكيد</label><textarea id="typed" class="num code" rows="2" autocomplete="off" spellcheck="false"></textarea><p class="error" hidden></p><div class="actions"><button class="primary block" id="b3">كتبته على الورق، أكمل التركيب</button></div></section>
+<section class="card" id="s2" hidden><h2>٢. المشروع</h2><p class="small">يُرفع الخادم إلى هذا المشروع. قد يستغرق دقيقة.</p><label for="ref">المشروع</label><select id="ref"></select><label class="check"><input type="checkbox" id="existing"> هذا بديل لمشروع ضاع، وعندي رمز الاسترداد القديم على الورقة</label><p class="error" hidden></p><div class="actions"><button class="primary block" id="b2">رفع الخادم</button></div></section>
+<section class="card" id="s3" hidden><h2>٣. رمز الاسترداد</h2><div id="fresh"><p><strong>اكتب هذا الرمز على ورقتين، واحفظ كل ورقة في مكان مختلف:</strong></p><p class="num code center" id="code"></p>
+<p class="small">يظهر هذه المرة فقط. به تُنشأ الحسابات، وتُفتح النسخ الاحتياطية، ويُستعاد الدخول لو ضاع الهاتف. لا تصوّره ولا ترسله لأحد.</p></div>
+<label for="typed">اكتبه من الورقة</label><textarea id="typed" class="num code" rows="2" autocomplete="off" spellcheck="false"></textarea><p class="error" hidden></p><div class="actions"><button class="primary block" id="b3">أكمل التركيب</button></div></section>
 <section class="card good" id="s4" hidden><h2>✓ تم</h2><p id="donetext"></p><p>افتح هذا العنوان على الهاتف بعد دقيقتين أو ثلاث:</p><p class="num code center" id="app"></p><p class="small">يمكنك الآن غلق هذه الصفحة.</p></section>
 </main><script nonce="${nonce}">
 const $ = (i) => document.getElementById(i);
@@ -122,7 +124,7 @@ async function step(n, body, next) {
 }
 const done = (d) => { $('code').textContent = $('typed').value = ''; $('donetext').textContent = d.update ? 'تم تحديث الخادم. البيانات ورمز الاسترداد كما هي.' : 'الخادم يعمل، والنسخ الليلي جاهز، والتطبيق يُنشر الآن.'; $('app').textContent = d.app; $('s4').hidden = false; };
 $('b1').onclick = () => step(1, { token: $('token').value }, (d) => { $('token').value = ''; $('ref').replaceChildren(...d.projects.map((p) => new Option(p.name + ' (' + p.region + ')', p.ref))); $('s2').hidden = false; });
-$('b2').onclick = () => step(2, { ref: $('ref').value }, (d) => { if (d.done) return done(d); $('code').textContent = d.code; $('s3').hidden = false; });
+$('b2').onclick = () => step(2, { ref: $('ref').value, existing: $('existing').checked }, (d) => { if (d.done) return done(d); $('fresh').hidden = !!d.existing; $('code').textContent = d.code ?? ''; $('s3').hidden = false; });
 $('b3').onclick = () => step(3, { typed: $('typed').value }, done);
 </script></body></html>`;
 

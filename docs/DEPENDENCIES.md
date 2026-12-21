@@ -1,34 +1,18 @@
-# الاعتماديات وسلسلة التوريد
+# الاعتماديات
 
-## SBOM (قائمة مكونات البرنامج)
+| المكون | الإصدار | أين | الترخيص |
+|---|---|---|---|
+| `postgres` (postgres.js) | 4.3.0 مثبّت | الخادم على Supabase (`server/deno.json`) والاختبارات | Unlicense |
+| `@electric-sql/pglite` | 0.6.3 مثبّت | الاختبارات والعرض المحلي فقط | Apache-2.0 |
+| Deno (Supabase Edge Runtime) وPostgres | يديرهما Supabase | الإنتاج | MIT · PostgreSQL |
+| Node.js | 26 | الاختبارات والبناء والتركيب فقط | MIT |
+| إجراءات GitHub الرسمية (`actions/*`) | مثبتة ببصمة commit | النشر والنسخ | MIT |
+| تطبيق الهاتف | **لا شيء** | — | — |
 
-| المكون | الإصدار | المصدر | الترخيص | الاستخدام |
-|---|---|---|---|---|
-| Node.js | 26 LTS ("Lithium")، مختبر على 26.13.0؛ **الخادم: 26.15.0** (تحديث أمني) | nodejs.org، البصمة SHA-256 مثبتة داخل `deploy/install.sh` | MIT | الخادم كله |
-| SQLite (داخل Node) | 3.54.0 مع Node 26.15.0 | مدمج | Public Domain | قاعدة البيانات |
-| OpenSSL (داخل Node) | مدمج | مدمج | Apache-2.0 | scrypt، AES-GCM، HMAC، HKDF |
-| Caddy (على الخادم) | نسخة Ubuntu 24.04 | أرشيف Ubuntu الموقّع (universe) | Apache-2.0 | HTTPS وشهادة Let's Encrypt تلقائياً |
-| rclone (على الخادم) | نسخة Ubuntu 24.04 | أرشيف Ubuntu الموقّع (universe) | MIT | رفع النسخ المشفرة إلى B2 |
-| حزم npm | **لا شيء** | — | — | `package.json` بدون dependencies |
-| مكتبات المتصفح | **لا شيء** | — | — | WebCrypto، IndexedDB، Service Worker مدمجة في المتصفح |
+لا اعتماديات متعدية للمكتبتين. `package-lock.json` محفوظ، والتثبيت بـ`npm ci --ignore-scripts`.
 
-لا يوجد `package-lock.json` لأنه لا توجد حزم. إذا أُضيفت حزمة مستقبلاً: يجب `npm ci` مع lockfile مثبّت، و`npm audit`، ومراجعة الحزمة واعتمادياتها المتعدية قبل الإضافة.
+## التحديث
 
-## ملاحظات من مراجعة الاعتماديات (انظر GITHUB_RESEARCH.md)
-
-- `node:sqlite` بدرجة استقرار 1.2 (release candidate) في Node 26، وليس "stable" بعد. تخفيف المخاطر: الواجهة المستخدمة صغيرة (prepare/run/get/all/backup)، والاختبارات تغطيها، والملف SQLite قياسي يمكن فتحه بأي أداة SQLite إذا لزم الانتقال.
-- `DatabaseSync` اسم قديم (DEP0210)؛ الكود يستخدم `Database` مع fallback.
-- مكتبات Excel: `exceljs` مرفوضة (قديمة، 181 اعتمادية متعدية، ثغرة في `unzipper`)، و`xlsx` من npm مرفوضة (ثغرات CVE-2023-30533 وCVE-2024-22363). الحالي: CSV بترميز UTF-8 مع BOM (يفتح بالعربي في Excel). XLSX مكتوب يدوياً مخطط له.
-- WebAuthn (البصمة/Face ID): `@simplewebauthn/server@14.2.0` إذا أُضيف لاحقاً (24 اعتمادية متعدية) — مؤجل.
-
-## إجراءات التحديث الآمن
-
-1. تحديث Node فقط إلى إصدار LTS نُشر منذ أسبوعين على الأقل، بعد قراءة ملاحظات الإصدار الأمنية.
-2. على نسخة تجريبية: `npm test` كاملاً ← تشغيل الخادم على `data-demo` ← تجربة يدوية.
-3. نسخة احتياطية يدوية متحقق منها قبل التحديث على الخادم الحقيقي.
-4. التحديث، ثم `node server/cli.js integrity`.
-5. الرجوع: إعادة تثبيت الإصدار السابق من Node (الملفات لم تتغير).
-
-## الفحص الآلي
-
-`npm test` (87 اختباراً حالياً). مقترح لـCI عند وجود مستودع Git بعيد: تشغيل `npm test` على كل commit + تنبيه بإصدارات Node الأمنية.
+1. غيّر الإصدار في `package.json` **و** `server/deno.json` معاً (اختبار آلي يرفض الاختلاف).
+2. `npm audit` ثم `npm test` (يشغّل اختبارات الخادم على السواق الحقيقي أيضاً).
+3. `npm run setup` لرفع الخادم.
