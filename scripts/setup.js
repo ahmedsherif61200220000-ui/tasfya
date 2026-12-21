@@ -150,6 +150,7 @@ export function serve(setup, { port = 0 } = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { server, url } = await serve(createSetup());
   console.log('The set-up page opens in your browser. Keep this window open until it says it is finished (Ctrl+C to stop).');
-  spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).on('error', () => console.log('Open this address:', url)).unref();
+  spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  console.log('If it does not open, copy this address into your browser:\n' + url);
   setTimeout(() => { server.close(); server.closeAllConnections(); process.exit(0); }, 60 * 60e3).unref();
 }
