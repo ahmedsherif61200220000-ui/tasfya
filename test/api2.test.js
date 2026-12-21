@@ -1,0 +1,138 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { env, E } from './helpers.js';
+
+const profit = (depositId, installmentNo, amount, cycleNo = 1) => ({ kind: 'PROFIT', depositId, cycleNo, installmentNo, amount: E(amount) });
+const err = (r, status, code) => { assert.equal(r.data?.error, code, `${r.status} ${JSON.stringify(r.data)}`); assert.equal(r.status, status); };
+const ok = (r) => { assert.equal(r.status, 200, JSON.stringify(r.data)); return r.data; };
+
+// ------------------------------------------------------------------ accounting through the API, continued
+test('negative Tasfya: investor returns money; refunds are not counted as cash until received', async () => {
+  const e = await env();
+  const dep = await e.deposit(await e.investor('نادر يوسف'), { payout: 'annual' });
+  await e.jump('2026-01-01T10:00:00Z');
+  ok(await e.pay(e.a, profit(dep, 1, 19200), '2026-01-01'));
+  ok(await e.a('POST', `/api/deposits/${dep}/cycles/1/close`, { body: { workValue: E(80000), expectedSettlement: '-' + E(3840) } }));
+  const before = await e.cash();
+  const fc = ok(await e.a('GET', '/api/forecast'));
+  assert.equal(fc.horizons.d7.refundsReceivable, E(3840));
+  assert.equal(fc.cashBalance, before.toString());
+  ok(await e.pay(e.a, { kind: 'SETTLEMENT_REFUND', depositId: dep, cycleNo: 1, amount: E(3840) }, '2026-01-01'));
+  assert.equal(await e.cash(), before + BigInt(E(3840)));
+});
+test('wrong amount (500,000 instead of 50,000): cancel with reason, history kept, cash corrected', async () => {
+  const e = await env('2025-02-01T09:00:00Z');
+  const id = await e.investor('ليلى عادل');
+  const dep = await e.deposit(id, { startDate: '2025-02-01', principal: E(500000) });
+  assert.equal(await e.cash(), BigInt(E(500000)));
+  ok(await e.a('POST', `/api/deposits/${dep}/cancel`, { body: { reason: 'المبلغ الصحيح 50,000' } }));
+  err(await e.a('POST', `/api/deposits/${dep}/cancel`, { body: { reason: 'مرة أخرى' } }), 409, 'ALREADY_CANCELLED');
+  await e.deposit(id, { startDate: '2025-02-01', principal: E(50000) });
+  const d = await e.detail(id);
+  assert.equal(d.totals.activePrincipal, E(50000));
+  assert.equal(d.deposits.find((x) => x.id === dep).status, 'cancelled');
+  assert.equal(d.ledger.filter((l) => l.kind === 'CAPITAL_IN').length, 2);
+  assert.equal(await e.cash(), BigInt(E(50000)));
+  err(await e.a('POST', `/api/investors/${id}/archive`, { body: { reason: 'لم يعد نشطا' } }), 409, 'HAS_ACTIVE_DEPOSITS');
+});
+test('optimistic concurrency on investor edits; a phone may repeat and may be missing', async () => {
+  const e = await env();
+  const id = await e.investor('رامي فتحي', '01001234567');
+  await e.investor('أخو رامي', '01001234567');
+  const v = (await e.detail(id)).investor.version;
+  ok(await e.a('PATCH', `/api/investors/${id}`, { body: { name: 'رامي فتحي علي', version: v } }));
+  err(await e.b('PATCH', `/api/investors/${id}`, { body: { name: 'رامي', version: v } }), 409, 'STALE_VERSION');
+  assert.equal((await e.detail(id)).investor.phone, '01001234567'); // RT-09: a field that was not sent keeps its value
+});
+test('partial withdrawal: money leaves at once, that month earns on what is left, Tasfya on the monthly capital', async () => {
+  const e = await env('2025-03-10T09:00:00Z');
+  const id = await e.investor('عمر شريف');
+  const dep = await e.deposit(id, { tasfyaMonths: 6 });
+  const cash = await e.cash();
+  const url = `/api/deposits/${dep}/withdraw`;
+  err(await e.a('POST', url, { body: { type: 'PARTIAL', amount: E(100000), businessDate: '2025-03-10', reason: 'طلبه' } }), 409, 'WITHDRAW_AMOUNT_INVALID');
+  const w = ok(await e.a('POST', url, { body: { type: 'PARTIAL', amount: E(30000), businessDate: '2025-03-10', reason: 'طلبه' } }));
+  assert.equal(await e.cash(), cash - BigInt(E(30000)));
+  let d = (await e.detail(id)).deposits[0];
+  assert.deepEqual(d.cycles[0].installments.slice(0, 4).map((i) => i.amount), [E(1600), E(1600), E(1120), E(1120)]);
+  assert.equal(d.activePrincipal, E(70000));
+  err(await e.a('POST', `/api/ledger/${w.entries[0].id}/reverse`, { body: { reason: 'تجربة' } }), 409, 'USE_WITHDRAWAL_CANCEL');
+  ok(await e.a('POST', `/api/withdrawals/${w.withdrawal.id}/cancel`, { body: { reason: 'سجلته غلط' } }));
+  err(await e.a('POST', `/api/withdrawals/${w.withdrawal.id}/cancel`, { body: { reason: 'سجلته غلط' } }), 409, 'ALREADY_CANCELLED');
+  d = (await e.detail(id)).deposits[0];
+  assert.equal(d.activePrincipal, E(100000)); assert.equal(await e.cash(), cash);
+});
+test('full withdrawal: earlier months stay due, nothing for that month, no Tasfya, then the investor can be archived', async () => {
+  const e = await env('2025-03-10T09:00:00Z');
+  const id = await e.investor();
+  const dep = await e.deposit(id);
+  ok(await e.a('POST', `/api/deposits/${dep}/withdraw`, { body: { type: 'FULL', businessDate: '2025-03-10', reason: 'سحب رأس المال' } }));
+  let d = (await e.detail(id)).deposits[0];
+  assert.equal(d.status, 'ended'); assert.equal(d.cycles[0].state, 'withdrawn');
+  assert.deepEqual(d.cycles[0].installments.map((i) => i.amount), [E(1600), E(1600)]);
+  err(await e.a('POST', `/api/deposits/${dep}/cycles/1/preview`, { body: { workValue: E(1) } }), 400, 'CYCLE_WITHOUT_TASFYA');
+  err(await e.a('POST', `/api/investors/${id}/archive`, { body: { reason: 'خلص' } }), 409, 'HAS_OPEN_BALANCES');
+  ok(await e.pay(e.a, [profit(dep, 1, 1600), profit(dep, 2, 1600)], '2025-03-10'));
+  ok(await e.a('POST', `/api/investors/${id}/archive`, { body: { reason: 'خلص' } }));
+  assert.equal(await e.cash(), -BigInt(E(3200)));
+  assert.equal(ok(await e.a('GET', '/api/investors')).investors.length, 0);
+  assert.equal(ok(await e.a('GET', '/api/investors?status=archived')).investors.length, 1);
+});
+test('rate change: from the next cycle, one at a time, cancellable before it applies', async () => {
+  const e = await env('2025-03-01T09:00:00Z');
+  const id = await e.investor();
+  const dep = await e.deposit(id, { tasfyaMonths: 6 });
+  const change = (p) => e.a('POST', `/api/deposits/${dep}/rate`, { body: { ratePercent: p, reason: 'اتفاق جديد' } });
+  const r = ok(await change('3.2'));
+  assert.equal(r.effectiveDate, '2025-07-01');
+  err(await change('2'), 409, 'MULTIPLE_RATE_CHANGES');
+  ok(await e.a('POST', `/api/rate-changes/${r.change.id}/cancel`, { body: { reason: 'رجعنا في كلامنا' } }));
+  const r2 = ok(await change('2.4'));
+  await e.jump('2025-07-02T09:00:00Z');
+  const d = (await e.detail(id)).deposits[0];
+  assert.deepEqual(d.cycles.map((c) => c.ordinaryMonthly), [E(1600), E(2400)]);
+  err(await e.a('POST', `/api/rate-changes/${r2.change.id}/cancel`, { body: { reason: 'متأخر' } }), 409, 'CHANGE_ALREADY_APPLIED');
+});
+test('fixed monthly expense: due on the pay day, new amount for every unpaid month, paid once, stop', async () => {
+  const e = await env('2025-03-05T09:00:00Z');
+  const cash = await e.cash();
+  const x = ok(await e.a('POST', '/api/expenses', { body: { name: 'صدقة', amount: E(5000), startMonth: '2025-01' } })).expense;
+  const list = async () => ok(await e.a('GET', '/api/expenses')).expenses[0];
+  assert.deepEqual((await list()).unpaid.map((m) => [m.period, m.amount]), [['2025-01', E(5000)], ['2025-02', E(5000)], ['2025-03', E(5000)]]);
+  const payX = (c, period, n) => e.pay(c, { kind: 'EXPENSE', expenseId: x.id, period, amount: E(n) }, '2025-03-05');
+  const both = await Promise.all([payX(e.a, '2025-01', 5000), payX(e.b, '2025-01', 5000)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  ok(await e.a('PATCH', `/api/expenses/${x.id}`, { body: { amount: E(6000), version: x.version } }));
+  err(await payX(e.b, '2025-02', 5000), 409, 'FIGURES_CHANGED');
+  ok(await payX(e.b, '2025-02', 6000));
+  const l = await list();
+  assert.deepEqual([l.name, l.paidTotal, l.lastPaid], ['صدقة', E(11000), '2025-02']);
+  assert.deepEqual(l.unpaid.map((m) => [m.period, m.amount]), [['2025-03', E(6000)]]);
+  assert.equal(await e.cash(), cash - BigInt(E(11000)));
+  const dash = ok(await e.a('GET', '/api/dashboard'));
+  assert.deepEqual([dash.monthlyExpenses, dash.expensesDue.amount], [E(6000), E(6000)]);
+  err(await e.a('PATCH', `/api/expenses/${x.id}`, { body: { endMonth: '2025-01', version: l.version } }), 409, 'EXPENSE_PAID_AFTER_END');
+  ok(await e.a('PATCH', `/api/expenses/${x.id}`, { body: { endMonth: '2025-02', version: l.version } }));
+  assert.equal((await list()).unpaid.length, 0);
+  err(await payX(e.a, '2025-03', 6000), 400, 'EXPENSE_MONTH_INVALID');
+  assert.equal(ok(await e.a('GET', '/api/reports/period?from=2025-03-01&to=2025-03-31')).sums.EXPENSE, E(11000));
+});
+test('pay day setting moves every due date; registers, receipts, due list and reports answer', async () => {
+  const e = await env('2025-03-03T09:00:00Z');
+  const id = await e.investor('سلمى');
+  const dep = await e.deposit(id);
+  ok(await e.a('PATCH', '/api/settings', { body: { payoutDay: '5' } }));
+  err(await e.a('PATCH', '/api/settings', { body: { payoutDay: '31' } }), 400, 'INVALID_SETTING');
+  err(await e.a('PATCH', '/api/settings', { body: { namesCheck: 'x' } }), 400, 'INVALID_SETTING');
+  const inst = (await e.detail(id)).deposits[0].cycles[0].installments;
+  assert.deepEqual(inst.slice(0, 2).map((i) => [i.dueDate, i.status]), [['2025-02-05', 'overdue'], ['2025-03-05', 'upcoming']]);
+  const p = ok(await e.pay(e.a, profit(dep, 1, 1600), '2025-03-03')).entries[0];
+  const rc = ok(await e.a('GET', `/api/receipts/${p.receipt_no}`));
+  assert.deepEqual([rc.entry.investor_name, rc.entry.period, rc.entry.by_name], ['سلمى', '2025-01', 'ahmed']);
+  const due = ok(await e.a('GET', '/api/due')).items;
+  assert.ok(due.length && due.every((i) => i.investorName === 'سلمى'));
+  ok(await e.a('POST', '/api/cash', { body: { kind: 'CASH_IN', amount: E(500), businessDate: '2025-03-03', note: 'رصيد أول المدة' } }));
+  const reg = ok(await e.a('GET', '/api/cash?from=2025-03-01'));
+  assert.equal(reg.balance, E(100000 - 1600 + 500)); assert.equal(reg.entries.length, 2);
+  for (const u of ['/api/tasfya', '/api/forecast', '/api/sessions', '/api/audit']) ok(await e.a('GET', u));
+});

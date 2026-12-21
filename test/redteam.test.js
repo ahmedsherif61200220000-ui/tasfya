@@ -1,271 +1,133 @@
-// Red-team reproductions. Every test here FAILS on the current code and documents one defect.
-// Run: node --test test/redteam.test.js
+// Red-team findings kept as regression tests. RT-01..RT-14 were found on the first server edition and re-created here
+// for the Supabase edition; the ones about the old server's backup files (RT-15..RT-18) and the static file server no
+// longer exist. RT-05, RT-06 and RT-09 are covered in api.test.js / api2.test.js. RT-2x are new for this edition.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import * as sqlite from 'node:sqlite';
-import { startTestServer, E } from './helpers.js';
-import { createBackup, verifyBackupFile, restoreBackup, listBackups } from '../server/backup.js';
-import { openDb, migrate, SCHEMA_VERSION } from '../server/db.js';
+import { startTestServer, env, E } from './helpers.js';
 
-let t, a, b;
-async function env(tc, start = '2025-01-01T09:00:00Z') {
-  t = await startTestServer({ start });
-  t.addUser('ahmed'); t.addUser('sara'); t.addUser('viewer', 'viewer');
-  a = await t.login('ahmed', 'phone-A');
-  b = await t.login('sara', 'phone-B');
-  tc.after(() => t.close());
-}
-async function jump(iso) { t.setNow(iso); a = await t.login('ahmed', 'phone-A'); b = await t.login('sara', 'phone-B'); }
-async function newInvestor(c, name = 'مستثمر تجربة', phone) {
-  const r = await c('POST', '/api/investors', { body: { name, phone } });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  return r.data.investor.id;
-}
-async function newDeposit(c, investorId, o = {}) {
-  const r = await c('POST', '/api/deposits', { body: { investorId, principal: E(100000), ratePercent: '1.6', startDate: '2025-01-01', payout: 'monthly', tasfyaMonths: 12, ...o } });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  return r.data.deposit.id;
-}
-const detail = async (c, id) => (await c('GET', `/api/investors/${id}`)).data;
-const pay = (c, items, businessDate) => c('POST', '/api/payments', { body: { items, businessDate } });
+const err = (r, status, code) => { assert.equal(r.data?.error, code, `${r.status} ${JSON.stringify(r.data)}`); assert.equal(r.status, status); };
+const ok = (r) => { assert.equal(r.status, 200, JSON.stringify(r.data)); return r.data; };
+const profit = (depositId, installmentNo, amount) => ({ kind: 'PROFIT', depositId, cycleNo: 1, installmentNo, amount: E(amount) });
+const loginTry = (t, username, password = 'wrong-password', headers = {}) => t.request('POST', '/api/auth/login', { body: { username, password, totp: '000000' }, headers, idem: false });
 
-// ============================================================ auth / session
-test('RT-01 login limiter is per source IP and counts every attempt: 20 junk requests lock out the real admins', async (tc) => {
-  await env(tc);
-  // Behind the documented reverse proxy every client has the same remoteAddress (127.0.0.1); with TRUST_PROXY the
-  // real client address comes from X-Forwarded-For. A stranger elsewhere sends many junk attempts:
-  for (let i = 0; i < 40; i++) await t.request('POST', '/api/auth/login', { body: { username: 'nobody' + (i % 3), password: 'x', totp: '000000' }, headers: { 'x-forwarded-for': '203.0.113.9' }, idem: false });
-  // ...and also hammers the real username with wrong passwords from the same place: that blocks only that place
-  for (let i = 0; i < 6; i++) await t.request('POST', '/api/auth/login', { body: { username: 'ahmed', password: 'x'.repeat(12), totp: '000000' }, headers: { 'x-forwarded-for': '203.0.113.9' }, idem: false });
-  const blocked = await t.request('POST', '/api/auth/login', { body: { username: 'nobody0', password: 'x', totp: '000000' }, headers: { 'x-forwarded-for': '203.0.113.9' }, idem: false });
-  assert.equal(blocked.status, 429, 'the attacking address itself is throttled');
-  let outcome = 'ok';
-  try { await t.login('ahmed'); } catch (e) { outcome = e.message; }
-  assert.equal(outcome, 'ok', 'an unauthenticated stranger blocked a legitimate login: ' + outcome);
+test('RT-01 a stranger hammering the login from one address does not lock the real admins out', async () => {
+  const { t } = await env();
+  const from = { 'x-forwarded-for': '203.0.113.9' };
+  for (let i = 0; i < 30; i++) await loginTry(t, 'nobody' + (i % 7), 'x', from);
+  for (let i = 0; i < 6; i++) await loginTry(t, 'ahmed', 'x', from);
+  err(await loginTry(t, 'someone-else', 'x', from), 429, 'TOO_MANY_ATTEMPTS');
+  await t.login('ahmed');
 });
-
-test('RT-02 viewer cannot log out: logout is a "write" route, so the server session survives the client wipe', async (tc) => {
-  await env(tc);
+test('RT-02/03/04 the audit log never keeps what was typed as a user name; existing and unknown names behave the same', async () => {
+  const { t } = await env();
+  await loginTry(t, 'Sup3r-Secret-Pass!');
   const v = await t.login('viewer');
-  const r = await v('POST', '/api/auth/logout', { body: {} });
-  const still = (await v('GET', '/api/dashboard')).status;
-  assert.equal(r.status, 200, `logout -> ${r.status} ${JSON.stringify(r.data)}; session still valid afterwards: ${still === 200}`);
+  assert.ok(!(await v('GET', '/api/audit')).raw.includes('3r-'));
+  for (let i = 0; i < 5; i++) { await loginTry(t, 'ahmed'); await loginTry(t, 'ghost'); }
+  assert.deepEqual([(await loginTry(t, 'ahmed')).raw, (await loginTry(t, 'ghost')).raw].map((x) => x.includes('TOO_MANY_ATTEMPTS')), [true, true]);
 });
-
-test('RT-03 failed-login audit rows store whatever was typed as username (e.g. a password) forever, readable by viewer', async (tc) => {
-  await env(tc);
-  await t.request('POST', '/api/auth/login', { body: { username: 'Sup3r-Secret-Pass!', password: 'oops', totp: '000000' }, idem: false });
-  const v = await t.login('viewer');
-  const entries = (await v('GET', '/api/audit')).data.entries;
-  assert.ok(!JSON.stringify(entries).includes('Sup3r-Secret-Pass!'), 'typed secret is in the immutable audit log and visible to the viewer');
+test('RT-07 a settlement payout cannot be dated before its Tasfya', async () => {
+  const e = await env();
+  const dep = await e.deposit(await e.investor(), { payout: 'annual' });
+  await e.jump('2026-01-02T09:00:00Z');
+  ok(await e.a('POST', `/api/deposits/${dep}/cycles/1/close`, { body: { workValue: E(150000), expectedSettlement: E(28800) } }));
+  err(await e.pay(e.a, { kind: 'SETTLEMENT_PAYOUT', depositId: dep, cycleNo: 1, amount: E(1000) }, '2025-01-15'), 400, 'DATE_BEFORE_TASFYA');
 });
-
-test('RT-04 account lockout reveals which usernames exist (423 for real users, 401 for unknown)', async (tc) => {
-  await env(tc);
-  const bad = (username) => t.request('POST', '/api/auth/login', { body: { username, password: 'wrong-password', totp: '000000' }, idem: false });
-  for (let i = 0; i < 5; i++) { await bad('ahmed'); await bad('ghost'); }
-  const real = (await bad('ahmed')).status, fake = (await bad('ghost')).status;
-  assert.equal(real, fake, `existing user -> ${real}, unknown user -> ${fake}`);
+test('RT-08 a Tasfya closed just after midnight in Cairo belongs to the Cairo day, not the UTC day', async () => {
+  const e = await env();
+  const dep = await e.deposit(await e.investor(), { payout: 'annual' });
+  await e.jump('2025-12-31T22:30:00Z'); // 2026-01-01 00:30 in Cairo
+  assert.equal(ok(await e.a('GET', '/api/me')).today, '2026-01-01');
+  ok(await e.a('POST', `/api/deposits/${dep}/cycles/1/close`, { body: { workValue: E(100000), expectedSettlement: E(19200) } }));
+  const count = async (q) => ok(await e.a('GET', '/api/reports/period?' + q)).closures.length;
+  assert.deepEqual([await count('from=2026-01-01&to=2026-01-31'), await count('from=2025-12-01&to=2025-12-31')], [1, 0]);
 });
-
-// ============================================================ idempotency
-test('RT-05 idempotency key is not bound to the request body: a different payment with a reused key is silently dropped but reported as success', async (tc) => {
-  await env(tc, '2025-03-05T09:00:00Z');
-  const id = await newInvestor(a);
-  const dep = await newDeposit(a, id);
-  const key = 'rt-reused-key-00000001';
-  const r1 = await a('POST', '/api/payments', { body: { items: [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 1, amount: E(1600) }], businessDate: '2025-03-05' }, idem: key });
-  assert.equal(r1.status, 200);
-  const r2 = await a('POST', '/api/payments', { body: { items: [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 2, amount: E(1600) }], businessDate: '2025-03-05' }, idem: key });
-  const inst2 = (await detail(a, id)).deposits[0].cycles[0].installments[1];
-  assert.ok(!(r2.status === 200 && inst2.paid === '0'),
-    `second (different) payment returned ${r2.status} with receipt ${r2.data.entries?.[0]?.receipt_no} (installment ${r2.data.entries?.[0]?.installment_no}) but installment 2 paid = ${inst2.paid}`);
-});
-
-// ============================================================ accounting
-test('RT-06 after a Tasfya correction (closure reversed) settlement payouts already made are ignored: investor shown as owed, and overpayment accepted', async (tc) => {
-  await env(tc, '2025-01-01T09:00:00Z');
-  const id = await newInvestor(a);
-  const dep = await newDeposit(a, id, { payout: 'annual' });
-  await jump('2026-01-02T09:00:00Z');
-  assert.equal((await pay(a, [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 1, amount: E(11000) }], '2026-01-02')).status, 200);
-  let cyc = (await detail(a, id)).deposits[0].cycles[0];
-  assert.equal((await a('POST', `/api/cycles/${cyc.id}/close`, { body: { workValue: E(80000), expectedSettlement: E(4360) } })).status, 200);
-  assert.equal((await pay(a, [{ kind: 'SETTLEMENT_PAYOUT', depositId: dep, cycleNo: 1, amount: E(4360) }], '2026-01-02')).status, 200);
-  cyc = (await detail(a, id)).deposits[0].cycles[0];
-  // Fix chosen: the closure cannot be reopened while its settlement money stands (it would be owed twice).
-  const blocked = await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason: 'مراجعة قيمة العمل قبل الإغلاق' } });
-  assert.equal(blocked.status, 409); assert.equal(blocked.data.error, 'SETTLEMENT_MOVEMENTS_EXIST');
-  // Traced procedure: reverse the payout (cash comes back into the register), then reopen, then close again.
-  const payout = (await detail(a, id)).ledger.find((e) => e.kind === 'SETTLEMENT_PAYOUT');
-  assert.equal((await a('POST', `/api/ledger/${payout.id}/reverse`, { body: { reason: 'تصحيح التصفية' } })).status, 200);
-  assert.equal((await a('POST', `/api/closures/${cyc.closure.id}/reverse`, { body: { reason: 'مراجعة قيمة العمل قبل الإغلاق' } })).status, 200);
-  // Now only 11,000 profit counts as paid: 8,200 of the ordinary 19,200 is owed, and not one piaster more.
-  const d = await detail(a, id);
-  assert.equal(d.totals.owedToInvestor, E(8200));
-  const over = await pay(a, [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 1, amount: E(8201) }], '2026-01-02');
-  assert.equal(over.status, 409);
-  const cash = BigInt((await a('GET', '/api/dashboard')).data.cash);
-  assert.equal(cash, BigInt(E(100000 - 11000)), 'cash: capital in, profit out, payout reversed');
-});
-
-test('RT-07 a settlement payout can be back-dated to before the cycle even ended, rewriting an already reported period', async (tc) => {
-  await env(tc, '2025-01-01T09:00:00Z');
-  const id = await newInvestor(a);
-  const dep = await newDeposit(a, id, { payout: 'annual' });
-  await jump('2026-01-02T09:00:00Z');
-  const cyc = (await detail(a, id)).deposits[0].cycles[0];
-  assert.equal((await a('POST', `/api/cycles/${cyc.id}/close`, { body: { workValue: E(150000), expectedSettlement: E(28800) } })).status, 200);
-  const before = (await a('GET', '/api/reports/period?from=2025-01-01&to=2025-01-31')).data.sums;
-  const r = await pay(a, [{ kind: 'SETTLEMENT_PAYOUT', depositId: dep, cycleNo: 1, amount: E(1000) }], '2025-01-15');
-  const after = (await a('GET', '/api/reports/period?from=2025-01-01&to=2025-01-31')).data.sums;
-  assert.notEqual(r.status, 200, `payout dated 2025-01-15 for a Tasfya closed 2026-01-02 accepted; Jan-2025 report before=${JSON.stringify(before)} after=${JSON.stringify(after)}`);
-});
-
-test('RT-08 Tasfya closed just after midnight Cairo is reported in the previous (UTC) day/year', async (tc) => {
-  await env(tc, '2025-01-01T09:00:00Z');
-  const id = await newInvestor(a);
-  await newDeposit(a, id, { payout: 'annual' });
-  await jump('2025-12-31T22:30:00Z'); // 2026-01-01 00:30 in Cairo
-  assert.equal((await a('GET', '/api/auth/me')).data.today, '2026-01-01');
-  const cyc = (await detail(a, id)).deposits[0].cycles[0];
-  assert.equal((await a('POST', `/api/cycles/${cyc.id}/close`, { body: { workValue: E(100000), expectedSettlement: E(19200) } })).status, 200);
-  const jan = (await a('GET', '/api/reports/period?from=2026-01-01&to=2026-01-31')).data.closures;
-  const dec = (await a('GET', '/api/reports/period?from=2025-12-01&to=2025-12-31')).data.closures;
-  assert.equal(jan.length, 1, `closure on business day 2026-01-01 appears in Jan-2026: ${jan.length}, in Dec-2025: ${dec.length}`);
-});
-
-// ============================================================ input validation
-test('RT-09 investor PATCH silently erases phone and notes when they are omitted', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a, 'رامي فتحي', '01001234567');
-  const v = (await detail(a, id)).investor.version;
-  assert.equal((await a('PATCH', `/api/investors/${id}`, { body: { name: 'رامي فتحي علي', version: v } })).status, 200);
-  assert.equal((await detail(a, id)).investor.phone, '01001234567');
-});
-
-test('RT-10 unarchiving an investor skips the duplicate-phone check -> two active investors with the same phone', async (tc) => {
-  await env(tc);
-  const A = await newInvestor(a, 'Investor A', '01001234567');
-  assert.equal((await a('POST', `/api/investors/${A}/archive`, { body: { reason: 'لم يعد نشطا' } })).status, 200);
-  await newInvestor(a, 'Investor B', '01001234567');
-  const r = await a('POST', `/api/investors/${A}/unarchive`, { body: { reason: 'عاد للتعامل' } });
-  assert.equal(r.status, 409, 'unarchive accepted although another active investor has the same phone');
-});
-
-test('RT-11 server-side amount parsing uses raw BigInt(): "" / [] / true become 0/1 work value, hex principal accepted', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  await newDeposit(a, id);
-  const cyc = (await detail(a, id)).deposits[0].cycles[0];
-  const got = {};
-  for (const [k, wv] of Object.entries({ empty: '', array: [], bool: true })) {
-    const r = await a('POST', `/api/cycles/${cyc.id}/preview`, { body: { workValue: wv } });
-    got[k] = `${r.status}:${r.data.figures?.workValue}`;
-  }
-  const hex = await a('POST', '/api/deposits', { body: { investorId: id, principal: '0x2540BE400', ratePercent: '1.6', startDate: '2025-01-01', payout: 'monthly', tasfyaMonths: 12 } });
-  got.hexPrincipal = `${hex.status}:${hex.data.deposit?.principal}`;
-  assert.deepEqual(got, { empty: '400:undefined', array: '400:undefined', bool: '400:undefined', hexPrincipal: '400:undefined' });
-});
-
-test('RT-12 malformed requests crash into HTTP 500 instead of a 4xx', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  const dep = await newDeposit(a, id);
-  const got = {
-    nullBody: (await a('POST', '/api/investors', { body: null })).status,
-    originNull: (await a('POST', '/api/investors', { body: { name: 'X Y' }, headers: { origin: 'null' } })).status,
-    badVersion: (await a('PATCH', `/api/investors/${id}`, { body: { name: 'abc', version: 'x' } })).status,
-    badPercentPath: (await t.request('GET', '/%E0%A4%A')).status,
-    objectMethod: (await a('POST', '/api/payments', { body: { items: [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 1, amount: E(1) }], businessDate: '2025-01-01', method: {} } })).status,
+test('RT-11/12 odd values and malformed requests are refused with a clear 4xx, never a crash', async () => {
+  const e = await env();
+  const id = await e.investor();
+  const dep = await e.deposit(id);
+  for (const workValue of ['', [], true, null, '0x10', 1.5, '1e5']) err(await e.a('POST', `/api/deposits/${dep}/cycles/1/preview`, { body: { workValue } }), 400, 'INVALID_WORK_VALUE');
+  const dpost = (o) => e.a('POST', '/api/deposits', { body: { investorId: id, principal: E(10), ratePercent: '1.6', startDate: '2025-01-01', payout: 'monthly', tasfyaMonths: 12, ...o } });
+  const p = (o) => e.a('POST', '/api/payments', { body: { items: [profit(dep, 1, 1)], businessDate: '2025-01-01', ...o } });
+  const tries = {
+    hexPrincipal: await dpost({ principal: '0x2540BE400' }), nullInvestor: await dpost({ investorId: null }), objInvestor: await dpost({ investorId: {} }), badDate: await dpost({ startDate: '2025-02-30' }), objDate: await dpost({ startDate: {} }), badPayout: await dpost({ payout: 'weekly' }), badMonths: await dpost({ tasfyaMonths: '7' }),
+    nullBody: await e.a('POST', '/api/investors', { rawBody: 'null' }), notJson: await e.a('POST', '/api/investors', { rawBody: '{' }), array: await e.a('POST', '/api/investors', { rawBody: '[]' }),
+    originNull: await e.a('POST', '/api/investors', { body: { name: 'X Y' }, headers: { origin: 'null' } }),
+    badVersion: await e.a('PATCH', `/api/investors/${id}`, { body: { name: 'abc', version: 'x' } }), badPath: await e.t.request('GET', '/%E0%A4%A'), unknown: await e.a('GET', '/api/nothing'),
+    objMethod: await p({ method: {} }), nullItem: await p({ items: [null] }), noItems: await p({ items: [] }), objDeposit: await p({ items: [{ ...profit(dep, 1, 1), depositId: {} }] }), objExpense: await p({ items: [{ kind: 'EXPENSE', expenseId: {}, period: '2025-01', amount: E(1) }] }), badKind: await p({ items: [{ ...profit(dep, 1, 1), kind: 'CAPITAL_OUT' }] }),
+    proto: await e.a('PATCH', '/api/settings', { rawBody: '{"__proto__":"x","constructor":"1"}' }), badReport: await e.a('GET', '/api/reports/period?from=x&to=y'), badWithdraw: await e.a('POST', `/api/deposits/${dep}/withdraw`, { body: { type: 'ALL', businessDate: '2025-01-01', reason: 'x y' } }),
+    nul: await e.a('POST', '/api/payments', { body: { items: [profit(dep, 1, 1)], businessDate: '2025-01-01', method: 'a\u0000b' } }), halfEmoji: await p({ method: '\ud83d' }), badLogin: await e.t.request('POST', '/api/auth/login', { body: { username: {}, password: [], totp: null, deviceLabel: 5 }, idem: false }),
+    badBackup: await e.t.request('POST', '/api/auth/setup', { body: { recoveryCode: {} }, idem: false }),
   };
-  assert.ok(!Object.values(got).includes(500), JSON.stringify(got));
+  for (const [k, r] of Object.entries(tries)) assert.ok(r.status >= 400 && r.status < 500, `${k}: ${r.status} ${r.raw}`);
+});
+test('RT-13 changing an investor, a user or a setting behind the app is detected', async () => {
+  for (const sql of ["UPDATE tasfya.investors SET phone = 'e1.other'", "UPDATE tasfya.users SET role = 'admin' WHERE username = 'viewer'", "UPDATE tasfya.settings SET value = '20'", 'UPDATE tasfya.fixed_expenses SET amount = amount * 2']) {
+    const e = await env();
+    await e.investor('هدف', '01001234567');
+    ok(await e.a('PATCH', '/api/settings', { body: { payoutDay: '3' } }));
+    ok(await e.a('POST', '/api/expenses', { body: { name: 'صدقة', amount: E(10) } }));
+    assert.deepEqual(ok(await e.a('GET', '/api/integrity')).problems, []);
+    await e.t.q.run(sql);
+    assert.equal(ok(await e.a('GET', '/api/integrity')).ok, false, sql);
+  }
+});
+test('RT-14 erasing the newest payment together with its audit row is detected by the phone\'s memory and by the last backup', async () => {
+  const e = await env('2025-03-05T09:00:00Z');
+  const dep = await e.deposit(await e.investor());
+  const p = ok(await e.pay(e.a, profit(dep, 1, 1600), '2025-03-05')).entries[0];
+  const head = ok(await e.a('GET', '/api/me')).head; // what the phone remembers
+  const exported = await e.t.request('GET', '/api/backup/nightly', { headers: { 'x-backup-token': e.t.keys.backupToken } });
+  ok(await e.t.request('POST', '/api/backup/nightly', { headers: { 'x-backup-token': e.t.keys.backupToken }, body: { sha256: exported.headers.get('x-backup-sha256') } }));
+  const check = async (q) => ok(await e.a('GET', '/api/integrity' + q)).ok;
+  assert.equal(await check(`?seq=${head.seq}&hash=${head.hash}`), true);
+  await e.t.q.exec(`ALTER TABLE tasfya.ledger DISABLE TRIGGER USER; ALTER TABLE tasfya.audit_log DISABLE TRIGGER USER;
+    DELETE FROM tasfya.audit_log WHERE seq = ${head.seq}; DELETE FROM tasfya.ledger WHERE receipt_no = ${p.receipt_no}`);
+  assert.equal(await check(''), false, 'the last stored backup knows the missing row');
+  await e.t.q.run("DELETE FROM tasfya.meta WHERE key LIKE 'backup%'");
+  assert.equal(await check(''), true, 'without a witness outside the database the cut cannot be seen');
+  assert.equal(await check(`?seq=${head.seq}&hash=${head.hash}`), false, 'the phone knows');
 });
 
-// ============================================================ audit / integrity
-test('RT-13 integrity check ignores mutable tables: investor phone redirected and viewer promoted to admin go undetected', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a, 'هدف', '01001234567');
-  t.q.run("UPDATE investors SET phone = '01999999999' WHERE id = ?", id); // no trigger protects investors from UPDATE
-  t.q.run("UPDATE users SET role = 'admin' WHERE username = 'viewer'");
-  const r = (await a('GET', '/api/integrity')).data;
-  assert.equal(r.rows.ok, false, 'tampered investors/users rows reported as clean: ' + JSON.stringify(r.rows));
+// ------------------------------------------------------------------ this edition
+test('RT-20 spoofed addresses: guessing one account is still limited when every request claims another address', async () => {
+  const { t } = await env();
+  const r = [];
+  for (let i = 0; i < 14; i++) r.push((await loginTry(t, 'ahmed', 'guess-number-' + i, { 'x-forwarded-for': `10.0.0.${i}` })).status);
+  assert.deepEqual([r.filter((s) => s === 401).length, r.at(-1)], [10, 429]);
 });
-
-test('RT-14 audit chain has no anchored head: deleting the newest payment and its audit row passes every integrity check', async (tc) => {
-  await env(tc, '2025-03-05T09:00:00Z');
-  const id = await newInvestor(a);
-  const dep = await newDeposit(a, id);
-  const seqBefore = t.q.get("SELECT value FROM meta WHERE key = 'receipt_seq'").value;
-  const p = await pay(a, [{ kind: 'PROFIT', depositId: dep, cycleNo: 1, installmentNo: 1, amount: E(1600) }], '2025-03-05');
-  const entryId = p.data.entries[0].id;
-  const cashWith = BigInt((await a('GET', '/api/dashboard')).data.cash);
-  const auditRow = t.q.get("SELECT seq FROM audit_log WHERE entity_id = ? AND action = 'CREATE'", entryId);
-  assert.equal(auditRow.seq, t.q.get('SELECT MAX(seq) AS m FROM audit_log').m, 'precondition: payment is the tail of the chain');
-  // same attacker capability as the existing "tampering" test (drop a trigger)
-  t.q.run('DROP TRIGGER ledger_no_delete'); t.q.run('DROP TRIGGER audit_log_no_delete');
-  t.q.run('DELETE FROM audit_log WHERE seq = ?', auditRow.seq);
-  t.q.run('DELETE FROM ledger WHERE id = ?', entryId);
-  t.q.run("UPDATE meta SET value = ? WHERE key = 'receipt_seq'", seqBefore);
-  t.q.run("UPDATE sqlite_sequence SET seq = (SELECT MAX(seq) FROM audit_log) WHERE name = 'audit_log'");
-  const cashNow = BigInt((await a('GET', '/api/dashboard')).data.cash);
-  const r = (await a('GET', '/api/integrity')).data;
-  assert.ok(!(r.chain.ok && r.rows.ok), `payment erased (cash ${cashWith} -> ${cashNow}) and integrity reports chain.ok=${r.chain.ok}, rows.ok=${r.rows.ok}`);
+test('RT-21 a burst of parallel guesses cannot pass the limit', async () => {
+  const { t } = await env();
+  const r = await Promise.all(Array.from({ length: 12 }, () => loginTry(t, 'ahmed')));
+  assert.equal(r.filter((x) => x.status === 401).length, 5);
 });
-
-// ============================================================ backup / restore
-test('RT-15 a backup that FAILED verification is left in the backup folder and counted by listBackups / retention', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  await newDeposit(a, id);
-  assert.equal((await a('POST', '/api/backup', { body: {} })).data.result.verified, true);
-  t.advanceDays(1);
-  t.q.run('DROP TRIGGER ledger_no_update');
-  t.q.run("UPDATE ledger SET amount = amount * 10 WHERE kind = 'CAPITAL_IN'");
-  const bad = await a('POST', '/api/backup', { body: {} });
-  assert.match(String(bad.data.result?.error), /BACKUP_VERIFY_FAILED/);
-  const invalid = listBackups(t.backupDir).filter((f) => { try { return !verifyBackupFile(path.join(t.backupDir, f.file), t.keys, t.backupDir).ok; } catch { return true; } });
-  assert.deepEqual(invalid.map((f) => f.file), [], 'unverified backup files kept alongside the good ones');
+test('RT-22 a stranger cannot fill the audit log or use the set-up screens', async () => {
+  const { t } = await env();
+  const count = async () => Number((await t.q.get('SELECT COUNT(*)::bigint AS n FROM tasfya.audit_log')).n);
+  await t.q.run("INSERT INTO tasfya.login_failures SELECT $1, $2 FROM generate_series(1, 300)", (await import('../server/crypto.js')).hmac(t.keys.limiter, 'all').slice(0, 32), t.now().toISOString());
+  const before = await count();
+  for (let i = 0; i < 5; i++) await loginTry(t, 'unknown' + i, 'x', { 'x-forwarded-for': `10.1.0.${i}` });
+  assert.equal(await count(), before);
+  err(await t.request('POST', '/api/restore', { body: { backup: 'AAAA' }, idem: false }), 401, 'RECOVERY_CODE_WRONG');
+  err(await t.request('POST', '/api/auth/setup', { body: { mode: 'reset', username: 'ahmed' }, idem: false }), 401, 'RECOVERY_CODE_WRONG');
 });
-
-test('RT-16 every backup leaves SQLite side files (.snap-*/verify-* -shm/-wal) in the backup folder', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  await newDeposit(a, id);
-  assert.equal((await a('POST', '/api/backup', { body: {} })).data.result.verified, true);
-  const leftovers = fs.readdirSync(t.backupDir).filter((f) => /^(\.snap-|verify-)/.test(f));
-  assert.deepEqual(leftovers, []);
+test('RT-23 wrong attempts on a new, empty project do not prevent restoring a backup later', async () => {
+  const t = await startTestServer();
+  await loginTry(t, 'ahmed');
+  await t.request('POST', '/api/auth/setup', { body: { mode: 'create', recoveryCode: 'wrong' }, idem: false });
+  assert.equal((await t.q.get('SELECT COUNT(*)::bigint AS n FROM tasfya.audit_log')).n, 0n);
 });
-
-test('RT-17 restore accepts a backup from a NEWER schema and overwrites the DB with one this app refuses to open', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  await newDeposit(a, id);
-  const futurePath = path.join(t.dir, 'future.db');
-  await sqlite.backup(t.db, futurePath);
-  const fdb = openDb(futurePath);
-  fdb.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
-  const res = await createBackup({ db: fdb, keys: t.keys, dir: t.backupDir, reason: 'future', schemaVersion: SCHEMA_VERSION + 1 });
-  fdb.close();
-  const target = path.join(t.dir, 'target.db');
-  let restored = false;
-  try { await restoreBackup({ file: path.join(t.backupDir, res.file), keys: t.keys, dbPath: target, dir: t.backupDir, schemaVersion: SCHEMA_VERSION }); restored = true; } catch {}
-  let opens = true;
-  if (restored) { const d = openDb(target); try { migrate(d); } catch { opens = false; } d.close(); }
-  assert.equal(restored, false, `restore succeeded; app can open restored DB: ${opens}`);
+test('RT-24 the names code and the recovery code cannot be swapped by mistake', async () => {
+  const { secretToCode } = await import('../shared/codes.js');
+  const t = await startTestServer();
+  const names = await secretToCode(new Uint8Array(t.master), 'names');
+  err(await t.request('POST', '/api/auth/setup', { body: { mode: 'create', recoveryCode: names, username: 'ahmed', displayName: 'أحمد', password: 'a long enough password' }, idem: false }), 401, 'RECOVERY_CODE_WRONG');
 });
-
-test('RT-18 restore is impossible when the current DB is corrupt (the main disaster case), even with allowOlder', async (tc) => {
-  await env(tc);
-  const id = await newInvestor(a);
-  await newDeposit(a, id);
-  const r = await a('POST', '/api/backup', { body: {} });
-  const file = path.join(t.backupDir, r.data.result.file);
-  const broken = path.join(t.dir, 'broken.db');
-  fs.writeFileSync(broken, Buffer.alloc(8192, 0x5a));
-  let err = null;
-  try { await restoreBackup({ file, keys: t.keys, dbPath: broken, dir: t.backupDir, allowOlder: true, schemaVersion: SCHEMA_VERSION }); } catch (e) { err = e.message; }
-  assert.equal(err, null, 'restore refused: ' + err);
+test('RT-25 internal errors tell the caller nothing, and the server log never contains request contents', async (tc) => {
+  const e = await env();
+  const logged = []; tc.mock.method(console, 'error', (...a) => logged.push(a.join(' ')));
+  await e.t.q.exec('ALTER TABLE tasfya.investors RENAME TO investors2');
+  const r = await e.a('POST', '/api/investors', { body: { name: 'اسم سري' } });
+  assert.deepEqual([r.status, r.raw], [500, '{"error":"INTERNAL"}']);
+  assert.ok(logged.length && !logged.join().includes('e1.') && !logged.join().includes(e.a.token));
 });

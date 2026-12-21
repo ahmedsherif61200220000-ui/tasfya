@@ -181,3 +181,12 @@ export function groupImportRows(values, existing = []) {
   }
   return { groups: [...groups.values()], errors };
 }
+
+/** The request sent to the server: grouped rows as raw cell text (the server validates the figures again itself). */
+export function importRequest(groups, raws) {
+  const byNo = new Map(raws.map((r) => [r.rowNo, r]));
+  return groups.map((g) => ({
+    ...(g.existing ? { investorId: g.existing.id } : { name: g.name, phone: g.phone, notes: g.investorNotes }),
+    rows: g.rows.map((v) => { const r = byNo.get(v.rowNo); return { rowNo: v.rowNo, amount: r.amount, rate: r.rate, startDate: r.startDate, payout: r.payout, tasfya: r.tasfya, paid: r.paid, depositNote: v.depositNote }; }),
+  }));
+}

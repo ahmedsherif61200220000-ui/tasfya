@@ -1,5 +1,7 @@
-// Cryptographic primitives, all from node:crypto (OpenSSL). No home-made algorithms.
+// Cryptographic primitives, all from node:crypto. No home-made algorithms. Runs on Node and on Deno (Supabase).
 import crypto from 'node:crypto';
+import { Buffer } from 'node:buffer';
+import { base32Encode, base32Decode } from '../shared/codes.js';
 
 const SCRYPT = { N: 32768, r: 8, p: 1, keylen: 64, maxmem: 128 * 1024 * 1024 };
 
@@ -27,23 +29,11 @@ export function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(expected, got);
 }
 // Used to spend the same time when the user does not exist (no user enumeration by timing).
-const DUMMY = hashPassword('dummy-password-for-timing');
+// A hash of random bytes that were thrown away: no password matches it.
+const DUMMY = `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$${crypto.randomBytes(16).toString('base64')}$${crypto.randomBytes(SCRYPT.keylen).toString('base64')}`;
 export function burnPasswordTime(password) { verifyPassword(password, DUMMY); }
 
 // ---------- TOTP (RFC 6238, SHA-1, 30 s, 6 digits: what authenticator apps support) ----------
-const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-export function base32Encode(buf) {
-  let bits = 0, value = 0, out = '';
-  for (const byte of buf) { value = (value << 8) | byte; bits += 8; while (bits >= 5) { out += B32[(value >>> (bits - 5)) & 31]; bits -= 5; } }
-  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
-  return out;
-}
-export function base32Decode(s) {
-  const clean = String(s).toUpperCase().replace(/[^A-Z2-7]/g, '');
-  let bits = 0, value = 0; const out = [];
-  for (const ch of clean) { value = (value << 5) | B32.indexOf(ch); bits += 5; if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; } }
-  return Buffer.from(out);
-}
 export function newTotpSecret() { return base32Encode(crypto.randomBytes(20)); }
 export function totpAt(secretB32, step) {
   const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(step));
@@ -84,21 +74,14 @@ export function decrypt(key, blob, aad = '') {
 
 // ---------- key hierarchy: one master secret (the paper recovery code) -> purpose keys (HKDF) ----------
 export function deriveKeys(master) {
-  const k = (info) => Buffer.from(crypto.hkdfSync('sha256', master, Buffer.from('tasfya-v1'), Buffer.from(info), 32));
-  return { audit: k('audit-hmac'), field: k('field-encryption'), backup: k('backup-encryption'), fingerprint: sha256(k('fingerprint')).slice(0, 16) };
-}
-/** Recovery code: the 32-byte master secret as grouped base32, with a 4-char checksum. */
-export function masterToRecoveryCode(master) {
-  const b = base32Encode(master);
-  const sum = base32Encode(crypto.createHash('sha256').update(master).digest()).slice(0, 4);
-  return (b + sum).match(/.{1,4}/g).join('-');
-}
-export function recoveryCodeToMaster(code) {
-  const clean = String(code).toUpperCase().replace(/[^A-Z2-7]/g, '');
-  const body = clean.slice(0, -4), sum = clean.slice(-4);
-  const master = base32Decode(body).subarray(0, 32);
-  if (master.length !== 32) throw new Error('RECOVERY_CODE_INVALID');
-  const expected = base32Encode(crypto.createHash('sha256').update(master).digest()).slice(0, 4);
-  if (expected !== sum) throw new Error('RECOVERY_CODE_CHECKSUM');
-  return master;
+  if (master.length !== 20) throw new Error('MASTER_KEY_INVALID');
+  const k = (info) => Buffer.from(crypto.hkdfSync('sha256', master, Buffer.from('tasfya-v2'), Buffer.from(info), 32));
+  return {
+    audit: k('audit-hmac'), field: k('field-encryption'), backup: k('backup-encryption'), limiter: k('login-limiter'),
+    // proves knowledge of the recovery code without keeping the code itself around
+    recovery: k('recovery-proof').toString('hex'),
+    // lets the nightly job download the (encrypted) backup and nothing else
+    backupToken: k('backup-download-token').toString('base64url'),
+    fingerprint: sha256(k('fingerprint')).slice(0, 16),
+  };
 }

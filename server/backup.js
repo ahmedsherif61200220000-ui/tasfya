@@ -1,179 +1,81 @@
-// Encrypted, self-verifying backups with GFS retention (30 daily / 12 weekly / 24 monthly).
-// A backup counts as "done" only after it has been decrypted, restored to a temp DB and checked.
-import fs from 'node:fs';
-import path from 'node:path';
+// Encrypted, self-verifying backups. A backup is one file: magic | header length | header (JSON) | AES-256-GCM of the
+// gzipped rows, with the header as authenticated data. Only the paper recovery code opens it.
+// The nightly job of the private GitHub repository downloads it with a token that can do nothing else, commits it,
+// and then confirms. Only a confirmed backup counts as a successful one.
+import { Buffer } from 'node:buffer';
 import zlib from 'node:zlib';
-import * as sqlite from 'node:sqlite';
-const sqliteBackup = sqlite.backup;
-const DatabaseSync = sqlite.Database ?? sqlite.DatabaseSync;
-import { encrypt, decrypt, sha256 } from './crypto.js';
+import { encrypt, decrypt, sha256, safeEqual } from './crypto.js';
 import { verifyAuditChain, verifyRowsAgainstAudit, chainHead } from './audit.js';
-import { q as makeQ } from './db.js';
+import { insertRows, SCHEMA_VERSION } from './db.js';
+import { fail } from './book.js';
 
-const MAGIC = Buffer.from('TSFYBK1\n');
-const PROTECTED_REASONS = new Set(['pre-restore', 'pre-migration']);
+const MAGIC = Buffer.from('TSFYBK2\n');
+// Insert order respects references. Sessions, login limits and idempotency keys are deliberately not backed up.
+const TABLES = [['users', 'id'], ['settings', 'key'], ['investors', 'id'], ['deposits', 'id'], ['deposit_cancellations', 'deposit_id'], ['rate_changes', 'id'], ['rate_change_cancellations', 'rate_change_id'],
+  ['withdrawals', 'id'], ['withdrawal_cancellations', 'withdrawal_id'], ['closures', 'id'], ['closure_reversals', 'closure_id'], ['fixed_expenses', 'id'], ['ledger', 'receipt_no'], ['audit_log', 'seq']];
+const MAX_AGE_HOURS = 36;
+const STATE = { EXPORT: 'backup_export', OK: 'backup_ok' };
 
-function writeAtomic(file, data) {
-  const tmp = file + '.tmp-' + process.pid;
-  const fd = fs.openSync(tmp, 'w');
-  try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, file);
+/** Must run in a 'read' transaction: every table is read from the same snapshot. */
+export async function createBackup(q, keys, now) {
+  const chain = await verifyAuditChain(q, keys.audit);
+  const same = await verifyRowsAgainstAudit(q, keys.audit);
+  // altered data never becomes a "good" backup: the nightly job fails and the app shows the warning
+  if (!chain.ok || !same.ok) fail('INTEGRITY_FAILED', 500);
+  const tables = {};
+  for (const [t, order] of TABLES) tables[t] = await q.all(`SELECT * FROM tasfya.${t} ORDER BY ${order}`);
+  const plain = Buffer.from(JSON.stringify(tables, (_, x) => (typeof x === 'bigint' ? x.toString() : x)));
+  const header = { v: 2, createdAt: now.toISOString(), schemaVersion: SCHEMA_VERSION, sha256: sha256(plain), rows: Object.values(tables).reduce((s, r) => s + r.length, 0), auditSeq: chain.count, auditHead: chain.head, keyFingerprint: keys.fingerprint };
+  const raw = JSON.stringify(header), hb = Buffer.from(raw);
+  const len = Buffer.alloc(4); len.writeUInt32BE(hb.length);
+  const file = Buffer.concat([MAGIC, len, hb, encrypt(keys.backup, zlib.gzipSync(plain), raw)]);
+  openBackup(file, keys); // a file that cannot be opened again is never handed out
+  return { file, header, fileSha256: sha256(file) };
 }
 
-/** Remove a SQLite file together with the -wal / -shm files SQLite may have created next to it. */
-function rmDb(file) { for (const ext of ['', '-wal', '-shm', '-journal']) fs.rmSync(file + ext, { force: true }); }
-
-export function readState(dir) {
-  try { return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { return { lastSuccess: null, lastFailure: null }; }
-}
-function writeState(dir, patch) { const s = { ...readState(dir), ...patch }; writeAtomic(path.join(dir, 'state.json'), JSON.stringify(s, null, 2)); return s; }
-
-/** Parse and decrypt a backup file. Throws if tampered/corrupt or wrong key. */
-export function openBackup(file, backupKey) {
-  const buf = fs.readFileSync(file);
-  if (!buf.subarray(0, MAGIC.length).equals(MAGIC)) throw new Error('BACKUP_BAD_MAGIC');
-  const hlen = buf.readUInt32BE(MAGIC.length);
-  const headerRaw = buf.subarray(MAGIC.length + 4, MAGIC.length + 4 + hlen).toString('utf8');
-  const header = JSON.parse(headerRaw);
-  let plain;
-  try { plain = zlib.gunzipSync(decrypt(backupKey, buf.subarray(MAGIC.length + 4 + hlen), headerRaw)); } catch { throw new Error('BACKUP_DECRYPT_FAILED'); }
-  if (sha256(plain) !== header.sha256) throw new Error('BACKUP_HASH_MISMATCH');
-  return { header, plain };
-}
-
-/** Restore the plaintext DB to a temp file and run every integrity check on it. */
-export function verifyBackupFile(file, keys, tmpDir) {
-  const { header, plain } = openBackup(file, keys.backup);
-  const tmp = path.join(tmpDir, `verify-${process.pid}-${Date.now()}.db`);
-  fs.writeFileSync(tmp, plain);
-  let db;
-  try {
-    db = new DatabaseSync(tmp, { readOnly: true });
-    const q = makeQ(db);
-    const integrity = q.get('PRAGMA integrity_check').integrity_check;
-    const chain = verifyAuditChain(q, keys.audit);
-    const rows = verifyRowsAgainstAudit(q, keys.audit);
-    const version = Number(q.get('PRAGMA user_version').user_version);
-    const ok = integrity === 'ok' && chain.ok && rows.ok && chain.count === header.auditCount && chain.head === header.auditHead;
-    return { ok, header, integrity, chainOk: chain.ok, rowsOk: rows.ok, auditCount: chain.count, schemaVersion: version };
-  } finally { db?.close(); rmDb(tmp); }
-}
-
-export async function createBackup({ db, keys, dir, offsiteDir, reason = 'scheduled', userId = 'system', schemaVersion, now = new Date() }) {
-  fs.mkdirSync(dir, { recursive: true });
-  // never reuse an existing file name (two backups in the same millisecond would overwrite a good copy)
-  let t = +now, stamp;
-  do { stamp = new Date(t++).toISOString().replace(/[:.]/g, '-'); } while (fs.existsSync(path.join(dir, `backup-${stamp}-${reason}.tsfy`)));
-  const tmp = path.join(dir, `.snap-${stamp}.db`);
-  try {
-    await sqliteBackup(db, tmp); // consistent online snapshot (SQLite backup API)
-    const plain = fs.readFileSync(tmp);
-    const snap = new DatabaseSync(tmp, { readOnly: true });
-    const chain = verifyAuditChain(makeQ(snap), keys.audit);
-    const head = chainHead(makeQ(snap));
-    snap.close();
-    if (!chain.ok) throw new Error('LIVE_AUDIT_CHAIN_BROKEN');
-    const header = { v: 1, createdAt: now.toISOString(), reason, userId, schemaVersion, sha256: sha256(plain), size: plain.length, auditCount: chain.count, auditHead: chain.head, auditSeq: head.seq, keyFingerprint: keys.fingerprint };
-    const headerRaw = JSON.stringify(header);
-    const hb = Buffer.from(headerRaw);
-    const len = Buffer.alloc(4); len.writeUInt32BE(hb.length);
-    const file = path.join(dir, `backup-${stamp}-${reason}.tsfy`);
-    writeAtomic(file, Buffer.concat([MAGIC, len, hb, encrypt(keys.backup, zlib.gzipSync(plain), headerRaw)]));
-    let v; try { v = verifyBackupFile(file, keys, dir); } catch { v = { ok: false }; }
-    if (!v.ok) { fs.rmSync(file, { force: true }); throw new Error('BACKUP_VERIFY_FAILED'); } // a file that failed verification is never kept
-    let offsite = null;
-    if (offsiteDir) {
-      try {
-        fs.mkdirSync(offsiteDir, { recursive: true });
-        const dest = path.join(offsiteDir, path.basename(file));
-        fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
-        offsite = sha256(fs.readFileSync(dest)) === sha256(fs.readFileSync(file)) ? 'ok' : 'mismatch';
-      } catch (e) { offsite = 'failed: ' + e.code; }
-    }
-    const result = { at: now.toISOString(), file: path.basename(file), reason, size: plain.length, auditCount: chain.count, auditSeq: head.seq, auditHead: chain.head, verified: true, offsite };
-    writeState(dir, { lastSuccess: result, ...(offsite && offsite !== 'ok' ? { lastOffsiteFailure: result } : {}) });
-    prune(dir, now);
-    return result;
-  } catch (e) {
-    writeState(dir, { lastFailure: { at: now.toISOString(), reason, error: e.message } });
-    throw e;
-  } finally { rmDb(tmp); }
-}
-
-export function listBackups(dir) {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter((f) => /^backup-.*\.tsfy$/.test(f)).map((f) => {
-    const m = /^backup-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-(.+)\.tsfy$/.exec(f);
-    return m && { file: f, at: new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${m[7]}Z`), reason: m[8] };
-  }).filter(Boolean).sort((a, b) => b.at - a.at);
-}
-
-/** Pure retention policy: which files to keep. Newest per day (30), per ISO week (12), per month (24), last 10, protected reasons. */
-export function retentionKeep(backups, now = new Date()) {
-  const keep = new Set();
-  const sorted = [...backups].sort((a, b) => b.at - a.at);
-  sorted.slice(0, 10).forEach((b) => keep.add(b.file));
-  const bucket = (fn, n) => { const seen = new Set(); for (const b of sorted) { const k = fn(b.at); if (seen.has(k)) continue; if (seen.size >= n) break; seen.add(k); keep.add(b.file); } };
-  bucket((d) => d.toISOString().slice(0, 10), 30);
-  bucket((d) => isoWeek(d), 12);
-  bucket((d) => d.toISOString().slice(0, 7), 24);
-  for (const b of sorted) if (PROTECTED_REASONS.has(b.reason) && now - b.at < 730 * 864e5) keep.add(b.file);
-  return keep;
-}
-function isoWeek(d) {
-  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-  const day = t.getUTCDay() || 7; t.setUTCDate(t.getUTCDate() + 4 - day);
-  const y = t.getUTCFullYear();
-  return `${y}-W${Math.ceil(((t - Date.UTC(y, 0, 1)) / 864e5 + 1) / 7)}`;
-}
-function prune(dir, now) {
-  const all = listBackups(dir);
-  const keep = retentionKeep(all, now);
-  for (const b of all) if (!keep.has(b.file)) fs.rmSync(path.join(dir, b.file), { force: true });
+/** Parse and decrypt. Throws if damaged, altered, or made by another installation. */
+export function openBackup(file, keys) {
+  const start = MAGIC.length + 4;
+  if (file.length < start + 30 || !file.subarray(0, MAGIC.length).equals(MAGIC)) fail('BACKUP_NOT_A_BACKUP');
+  const raw = file.subarray(start, start + file.readUInt32BE(MAGIC.length)).toString('utf8');
+  let header; try { header = JSON.parse(raw); } catch { fail('BACKUP_DAMAGED'); }
+  if (header.keyFingerprint !== keys.fingerprint) fail('BACKUP_OTHER_KEY');
+  let plain; try { plain = zlib.gunzipSync(decrypt(keys.backup, file.subarray(start + Buffer.byteLength(raw)), raw)); } catch { fail('BACKUP_DAMAGED'); }
+  if (sha256(plain) !== header.sha256) fail('BACKUP_DAMAGED');
+  return { header, tables: JSON.parse(plain.toString('utf8')) };
 }
 
 /**
- * Restore a backup over the DB file. The server must be stopped. Refuses an older backup over a newer DB
- * unless allowOlder is set. Always snapshots the current DB first.
+ * Load a backup into an EMPTY installation (inside one 'write' transaction). Everything is checked again after
+ * loading; any difference makes the whole transaction fail. There is no way to overwrite existing records.
  */
-export async function restoreBackup({ file, keys, dbPath, dir, allowOlder = false, schemaVersion }) {
-  const v = verifyBackupFile(file, keys, dir);
-  if (!v.ok) throw new Error('BACKUP_NOT_VALID');
-  // a backup made by a newer version of the app would leave a database this version refuses to open
-  if (schemaVersion != null && (v.schemaVersion > schemaVersion || Number(v.header.schemaVersion ?? 0) > schemaVersion)) {
-    throw new Error(`BACKUP_FROM_NEWER_VERSION (backup schema ${v.schemaVersion}, this app ${schemaVersion})`);
-  }
-  let movedAside = null;
-  if (fs.existsSync(dbPath)) {
-    let cur = null, curCount = null;
-    try {
-      cur = new DatabaseSync(dbPath);
-      if (cur.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('corrupt');
-      curCount = Number(cur.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n);
-    } catch { cur?.close(); cur = null; }
-    if (cur) {
-      if (curCount > v.header.auditCount && !allowOlder) { cur.close(); throw new Error(`BACKUP_OLDER_THAN_CURRENT (backup has ${v.header.auditCount} audit rows, current DB has ${curCount})`); }
-      try { await createBackup({ db: cur, keys, dir, reason: 'pre-restore', schemaVersion }); } finally { cur.close(); }
-    } else {
-      // The current database cannot be read (the main disaster case). It cannot be backed up, so it is kept
-      // as a file next to the database instead; this needs the same explicit confirmation as an older restore.
-      if (!allowOlder) throw new Error('CURRENT_DB_UNREADABLE (use --allow-older to restore; the damaged file is kept aside)');
-      movedAside = `${dbPath}.damaged-${Date.now()}`;
-      for (const ext of ['', '-wal', '-shm']) if (fs.existsSync(dbPath + ext)) fs.renameSync(dbPath + ext, movedAside + ext);
-    }
-  }
-  const { plain } = openBackup(file, keys.backup);
-  for (const ext of ['-wal', '-shm']) fs.rmSync(dbPath + ext, { force: true });
-  writeAtomic(dbPath, plain);
-  return { ...v.header, movedAside };
+export async function restoreBackup(ctx, file) {
+  if ((await ctx.q.get('SELECT COUNT(*)::bigint AS n FROM tasfya.users')).n > 0n || (await chainHead(ctx.q)).seq > 0) fail('RESTORE_NOT_EMPTY', 409);
+  const { header, tables } = openBackup(file, ctx.keys);
+  if (header.schemaVersion !== SCHEMA_VERSION) fail('BACKUP_OTHER_VERSION', 409, { backup: header.schemaVersion, app: SCHEMA_VERSION });
+  // The guards judge new operations one by one; a complete, already verified history is loaded without them.
+  for (const t of ['ledger', 'closures']) await ctx.q.exec(`ALTER TABLE tasfya.${t} DISABLE TRIGGER USER`);
+  for (const [t] of TABLES) if (tables[t]?.length) await insertRows(ctx.q, t, tables[t]);
+  for (const t of ['ledger', 'closures']) await ctx.q.exec(`ALTER TABLE tasfya.${t} ENABLE TRIGGER USER`);
+  const chain = await verifyAuditChain(ctx.q, ctx.keys.audit), rows = await verifyRowsAgainstAudit(ctx.q, ctx.keys.audit);
+  if (!chain.ok || !rows.ok || chain.head !== header.auditHead) fail('BACKUP_FAILED_CHECKS', 409);
+  ctx.w.audit({ userId: 'recovery', action: 'RESTORE', entityType: 'backup', entityId: header.sha256.slice(0, 16), reason: `backup of ${header.createdAt}` });
+  return { createdAt: header.createdAt, rows: header.rows };
 }
 
-/** State written by the separate off-site upload job (deploy/offsite-sync.sh). Older than 26 h = not OK. */
-export function readOffsiteSync(dir, now = new Date()) {
-  try {
-    const s = JSON.parse(fs.readFileSync(path.join(dir, 'offsite-state.json'), 'utf8'));
-    const at = new Date(s.at); if (Number.isNaN(at.getTime())) throw new Error();
-    const stale = (now - at) / 36e5 >= 26;
-    return { ok: s.ok === true && !stale, at: at.toISOString(), error: s.ok !== true ? String(s.error ?? 'FAILED').slice(0, 80) : stale ? 'STALE' : null };
-  } catch { return { ok: false, at: null, error: 'NEVER_RAN' }; }
+// ---------------------------------------------------------------- nightly job
+export const tokenOk = (keys, token) => typeof token === 'string' && safeEqual(token, keys.backupToken);
+const putState = (q, key, v) => q.run('INSERT INTO tasfya.meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, JSON.stringify(v));
+const getState = async (q, key) => { const r = await q.get('SELECT value FROM tasfya.meta WHERE key = $1', key); return r ? JSON.parse(r.value) : null; };
+
+export const noteExport = (q, b) => putState(q, STATE.EXPORT, { at: b.header.createdAt, fileSha256: b.fileSha256, size: b.file.length, auditSeq: b.header.auditSeq, auditHead: b.header.auditHead });
+/** The job calls this after the file is safely stored; the checksum proves it stored exactly what was handed out. */
+export async function confirmExport(q, fileSha256, now) {
+  const e = await getState(q, STATE.EXPORT);
+  if (!e || e.fileSha256 !== fileSha256) fail('BACKUP_UNKNOWN', 409);
+  await putState(q, STATE.OK, { ...e, confirmedAt: now.toISOString() });
+}
+export async function backupStatus(q, now) {
+  const last = await getState(q, STATE.OK);
+  return { lastSuccess: last && { at: last.at, size: last.size, auditSeq: last.auditSeq, auditHead: last.auditHead }, healthy: !!last && now - new Date(last.at) < MAX_AGE_HOURS * 36e5 };
 }

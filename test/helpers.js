@@ -1,71 +1,74 @@
-// Test harness: a real HTTP server on an ephemeral port, a temp data dir, a controllable clock.
-import http from 'node:http';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+// Test harness: the real API function on a real Postgres (PGlite), a controllable clock, and clients that encrypt and
+// decrypt names exactly like the phones do (public/js/vault.js).
 import crypto from 'node:crypto';
-import { openDb, migrate, q as makeQ } from '../server/db.js';
+import { openPglite } from '../server/driver-pglite.js';
 import { createApp } from '../server/app.js';
-import { deriveKeys, hashPassword, newTotpSecret, encrypt, totpAt, randomId } from '../server/crypto.js';
-import { createBackup, readState } from '../server/backup.js';
-import { appendAudit, currentFingerprint } from '../server/audit.js';
-import { fileAnchor } from '../server/anchor.js';
+import { deriveKeys, totpAt } from '../server/crypto.js';
+import { secretToCode } from '../shared/codes.js';
+import * as vault from '../public/js/vault.js';
 
-export async function startTestServer({ start = '2025-01-01T09:00:00Z' } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasfya-test-'));
-  const dbPath = path.join(dir, 'app.db');
-  const db = openDb(dbPath);
-  migrate(db);
-  const keys = deriveKeys(crypto.randomBytes(32));
+export const ORIGIN = 'https://app.example';
+export const E = (n) => (BigInt(n) * 100n).toString(); // EGP -> piasters string for the API
+const PASSWORD = 'correct horse battery';
+
+let shared = null; // one database per test file; every test starts from an empty schema
+/** driver: an existing database (kept as it is) instead of a new empty one. */
+export async function startTestServer({ start = '2025-01-01T09:00:00Z', master = crypto.randomBytes(20), driver } = {}) {
+  if (!driver) {
+    driver = shared ??= globalThis.TEST_DRIVER ? await globalThis.TEST_DRIVER() : await openPglite();
+    await driver.exec('DROP SCHEMA IF EXISTS tasfya CASCADE');
+  }
+  if (!vault.hasKey()) await vault.unlock(new Uint8Array(20).fill(5));
+  const keys = deriveKeys(master);
+  const recoveryCode = await secretToCode(new Uint8Array(master), 'recovery');
   let now = new Date(start);
-  const clock = () => now;
-  const backupDir = path.join(dir, 'backups');
-  // same contract as server/index.js: failures are reported, not thrown
-  const runBackup = (reason) => createBackup({ db, keys, dir: backupDir, reason, schemaVersion: 1, now: clock() }).catch((e) => ({ error: e.message }));
-  const anchor = fileAnchor(path.join(dir, 'audit-anchor.json'));
-  const app = createApp({ db, keys, clock, runBackup, anchor, trustProxy: true, backupStatus: () => readState(backupDir) });
-  const server = http.createServer(app);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const q = makeQ(db);
+  const app = createApp({ driver, keys, clock: () => now, allowedOrigins: [ORIGIN] });
 
-  const users = {};
-  function addUser(username, role = 'admin', password = 'correct horse battery') {
-    const id = randomId(); const secret = newTotpSecret();
-    q.run('INSERT INTO users (id, username, display_name, role, pw_hash, totp_enc, created_at) VALUES (?,?,?,?,?,?,?)', id, username, username, role, hashPassword(password), encrypt(keys.field, Buffer.from(secret), 'totp:' + id).toString('base64'), now.toISOString());
-    appendAudit(q, keys.audit, { at: now.toISOString(), userId: 'test', action: 'USER_CREATE', entityType: 'users', entityId: id, after: { username, role, _fp: currentFingerprint(q, keys.audit, 'users', id) } });
-    users[username] = { id, secret, password };
-    return users[username];
-  }
-  const totp = (username) => totpAt(users[username].secret, Math.floor(+now / 1000 / 30));
-
-  async function request(method, url, { body, cookie, headers = {}, idem } = {}) {
+  async function request(method, url, { body, rawBody, headers = {}, idem, plain } = {}) {
     const h = { ...headers };
-    if (body !== undefined || method !== 'GET') h['content-type'] ??= 'application/json';
-    if (cookie) h.cookie = cookie;
-    if (method !== 'GET' && idem !== false) h['idempotency-key'] = idem ?? crypto.randomUUID();
-    const res = await fetch(base + url, { method, headers: h, body: body === undefined ? (method === 'GET' ? undefined : '{}') : JSON.stringify(body) });
-    const text = await res.text();
-    let data; try { data = JSON.parse(text); } catch { data = text; }
-    return { status: res.status, data, headers: res.headers };
+    if (method !== 'GET') { h['content-type'] ??= 'application/json'; if (idem !== false) h['idempotency-key'] = idem ?? crypto.randomUUID(); }
+    const payload = method === 'GET' ? undefined : rawBody ?? JSON.stringify(body === undefined ? {} : plain ? body : await vault.sealBody(body));
+    const res = await app(new Request('http://api.test' + url, { method, headers: h, body: payload }));
+    if (res.headers.get('content-type') === 'application/octet-stream') return { status: res.status, file: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+    const raw = await res.text();
+    const data = raw ? JSON.parse(raw) : null;
+    return { status: res.status, raw, data: await vault.openAll(data), headers: res.headers };
   }
+  const users = {};
+  async function addUser(username, role = 'admin') {
+    const r = await request('POST', '/api/auth/setup', { body: { mode: 'create', recoveryCode, username, displayName: username, role, password: PASSWORD }, idem: false });
+    if (r.status !== 200) throw new Error('setup failed ' + JSON.stringify(r.data));
+    return (users[username] = { secret: r.data.totpKey, password: PASSWORD });
+  }
+  const totp = (username) => totpAt(users[username].secret, Math.floor(+now / 30000));
+  const tick = () => { now = new Date(+now + 31000); }; // a TOTP code is single-use: move to the next 30 s step
   async function login(username, device = 'test') {
-    now = new Date(+now + 31000); // a TOTP code is single-use: move to the next 30 s step
+    tick();
     const r = await request('POST', '/api/auth/login', { body: { username, password: users[username].password, totp: totp(username), deviceLabel: device }, idem: false });
     if (r.status !== 200) throw new Error('login failed ' + JSON.stringify(r.data));
-    const cookie = r.headers.get('set-cookie').split(';')[0];
-    // client helper bound to this session
-    const proof = r.data.proof;
-    const c = (method, url, opts = {}) => request(method, url, { ...opts, cookie, headers: { 'x-session-proof': proof, ...(opts.headers ?? {}) } });
-    c.proof = proof;
-    c.cookie = cookie;
+    const c = (method, url, opts = {}) => request(method, url, { ...opts, headers: { 'x-session': r.data.token, ...(opts.headers ?? {}) } });
+    c.token = r.data.token;
     return c;
   }
   return {
-    dir, dbPath, db, q, keys, base, backupDir, anchor, request, login, addUser, totp, users,
-    setNow: (iso) => { now = new Date(iso); }, advanceDays: (n) => { now = new Date(+now + n * 864e5); },
-    close: async () => { await new Promise((r) => server.close(r)); db.close(); fs.rmSync(dir, { recursive: true, force: true }); },
+    driver, q: driver, keys, master, recoveryCode, app, request, login, addUser, totp, tick, users,
+    now: () => now, setNow: (iso) => { now = new Date(iso); }, advanceDays: (n) => { now = new Date(+now + n * 864e5); },
   };
 }
 
-export const E = (n) => (BigInt(n) * 100n).toString(); // EGP -> piasters string for the API
+/** Two admins and a viewer, plus the shortcuts most tests need. `e.a` and `e.b` change after a jump in time. */
+export async function env(start = '2025-01-01T09:00:00Z', opts = {}) {
+  const t = await startTestServer({ start, ...opts });
+  await t.addUser('ahmed'); await t.addUser('sara'); await t.addUser('viewer', 'viewer');
+  const e = { t, a: await t.login('ahmed', 'phone-A'), b: await t.login('sara', 'phone-B') };
+  const must = (r) => { if (r.status !== 200) throw new Error(`${r.status} ${JSON.stringify(r.data)}`); return r.data; };
+  return Object.assign(e, {
+    must,
+    jump: async (iso) => { t.setNow(iso); e.a = await t.login('ahmed', 'phone-A'); e.b = await t.login('sara', 'phone-B'); },
+    investor: async (name = 'مستثمر تجربة', phone) => must(await e.a('POST', '/api/investors', { body: { name, phone } })).investor.id,
+    deposit: async (investorId, o = {}) => must(await e.a('POST', '/api/deposits', { body: { investorId, principal: E(100000), ratePercent: '1.6', startDate: '2025-01-01', payout: 'monthly', tasfyaMonths: 12, ...o } })).deposit.id,
+    detail: async (id) => must(await e.a('GET', `/api/investors/${id}`)),
+    cash: async () => BigInt(must(await e.a('GET', '/api/dashboard')).cash),
+    pay: (c, items, businessDate) => c('POST', '/api/payments', { body: { items: [].concat(items), businessDate } }),
+  });
+}
