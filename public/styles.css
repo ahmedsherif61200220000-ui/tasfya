@@ -99,3 +99,4 @@ details > summary { cursor: pointer; font-weight: 600; min-height: 40px; display
   .sign { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-top: 50px; }
   .sign div { border-top: 1px solid #000; padding-top: 6px; text-align: center; }
 }
+.code { direction: ltr; unicode-bidi: isolate; white-space: normal; overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; font-size: 1.15rem; letter-spacing: .06em; text-align: center; }

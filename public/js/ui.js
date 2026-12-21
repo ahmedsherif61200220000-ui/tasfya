@@ -1,5 +1,5 @@
 // Tiny DOM helpers. Text is always inserted as text nodes (never innerHTML), so data cannot inject markup.
-import { formatMoney, parseMoney, formatRate } from '/shared/money.js';
+import { formatMoney, parseMoney, formatRate } from '../shared/money.js';
 import { errorText } from './texts.js';
 
 export const prefs = { currency: 'ج.م', digits: 'latn', companyName: '' };
@@ -36,6 +36,10 @@ export function dateText(iso) {
   const n = (x) => (prefs.digits === 'arab' ? String(x).replace(/\d/g, (c) => '٠١٢٣٤٥٦٧٨٩'[c]) : String(x));
   return `${n(d)} ${MONTHS[m - 1]} ${n(y)}`;
 }
+/** "2026-02" -> "فبراير 2026" */
+export const monthText = (period) => (period ? dateText(period + '-01').replace(/^\S+ /, '') : '—');
+/** What an installment pays for: one month, or (annual payout) all the months up to one. */
+export const profitText = ({ period, payout }) => (payout === 'annual' ? 'أرباح حتى آخر ' : 'ربح ') + monthText(period);
 export function dateTimeText(iso) {
   if (!iso) return '—';
   const t = new Date(iso);

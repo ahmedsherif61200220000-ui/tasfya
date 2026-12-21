@@ -1,6 +1,6 @@
 // Local, PIN-protected storage on the phone (IndexedDB + WebCrypto).
-// Holds: the session proof (needed by the server for every request), the last data snapshot for offline
-// reading, and drafts. Everything is AES-GCM encrypted with a key derived from the PIN (PBKDF2-SHA256).
+// Holds: the session token (needed by the server for every request), the names key, the last data snapshot for
+// offline reading, and drafts. Everything is AES-GCM encrypted with a key derived from the PIN (PBKDF2-SHA256).
 const DB_NAME = 'tasfya-local', STORE = 'kv', ITER = 600_000, MAX_PIN_TRIES = 5;
 let key = null; // CryptoKey in memory only while unlocked
 
@@ -41,13 +41,13 @@ export const hasPin = async () => !!(await rget('pin-salt'));
 export const isUnlocked = () => !!key;
 export function lock() { key = null; }
 
-/** First set-up after login: choose a PIN; stores the session proof under it. */
-export async function setupPin(pin, proof, user) {
+/** First set-up after login: choose a PIN; stores the session {token, user, names} under it. */
+export async function setupPin(pin, session) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   key = await deriveKey(pin, salt);
   await rput('pin-salt', salt);
   await rput('check', await enc('ok'));
-  await rput('session', await enc({ proof, user }));
+  await rput('session', await enc(session));
   await rput('pin-tries', 0);
 }
 
@@ -72,7 +72,9 @@ export async function changePin(newPin) {
   const session = await dec(await rget('session'));
   const snapshot = await getSecret('snapshot');
   const drafts = await getSecret('drafts');
-  await setupPin(newPin, session.proof, session.user);
+  const head = await getSecret('head');
+  await setupPin(newPin, session);
+  if (head) await putSecret('head', head);
   if (snapshot) await putSecret('snapshot', snapshot);
   if (drafts) await putSecret('drafts', drafts);
 }
@@ -92,6 +94,18 @@ export async function cacheResponse(url, data) {
   await putSecret('snapshot', snap);
 }
 export async function cachedResponse(url) { return ((await getSecret('snapshot')) ?? {})[url] ?? null; }
+
+/**
+ * Newest row of the audit log this phone has seen. The log only grows: if the server ever shows a shorter one, or
+ * another row in that place, records were removed behind the app's back. Returns false in the first case.
+ */
+export async function rememberHead(head) {
+  const seen = await getSecret('head');
+  if (seen && head.seq < seen.seq) return false;
+  await putSecret('head', head);
+  return true;
+}
+export const seenHead = () => getSecret('head');
 
 // Drafts: saved offline, confirmed only online by an explicit action
 export async function listDrafts() { return (await getSecret('drafts')) ?? []; }

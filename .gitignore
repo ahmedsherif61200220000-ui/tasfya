@@ -1,6 +1,7 @@
 # real and demo data, keys and backups never go to git
 data/
-data-demo/
+data-demo*/
+dist/
 *.db
 *.db-wal
 *.db-shm

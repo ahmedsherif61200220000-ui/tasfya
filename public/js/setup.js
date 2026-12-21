@@ -1,0 +1,159 @@
+// Screens before the app opens: login, account set-up with the paper recovery code, restoring a backup, the names
+// code, and the PIN. Each screen ends by calling the next one; finish(session) hands over to the app.
+import * as api from './api.js';
+import * as store from './store.js';
+import * as vault from './vault.js';
+import { h, toast, field } from './ui.js';
+import { errorText } from './texts.js';
+import { secretToCode, codeToSecret, SECRET_BYTES } from '../shared/codes.js';
+
+let show, finish; // given by app.js
+export function init(o) { show = o.show; finish = o.finish; }
+
+const TITLE = 'إدارة الأموال والتصفية';
+const ltr = (attrs) => h('input', { class: 'num', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', autocomplete: 'off', ...attrs });
+const codeBox = (label) => h('textarea', { class: 'num code', rows: 2, maxlength: 80, autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false', 'aria-label': label });
+const link = (text, onclick) => h('button', { type: 'button', class: 'ghost block', onclick }, text);
+
+/** A form that shows its own errors and cannot be sent twice. */
+function form(fields, label, onsubmit) {
+  const err = h('p', { class: 'error', hidden: true, role: 'alert' });
+  const btn = h('button', { class: 'primary block', type: 'submit' }, label);
+  return h('form', { onsubmit: async (e) => {
+    e.preventDefault(); err.hidden = true; btn.disabled = true;
+    try { await onsubmit(); } catch (ex) { err.textContent = ex.text ?? errorText(ex.code ?? 'INTERNAL'); err.hidden = false; btn.disabled = false; }
+  } }, fields, err, h('div', { class: 'actions' }, btn));
+}
+const problem = (text) => Object.assign(new Error(text), { text });
+
+// ---------------------------------------------------------------- login
+export function loginScreen() {
+  store.lock(); vault.lock(); api.setToken(null);
+  const user = ltr({ autocomplete: 'username' });
+  const pass = h('input', { type: 'password', autocomplete: 'current-password' });
+  const code = h('input', { class: 'pin', inputmode: 'numeric', maxlength: 6, autocomplete: 'one-time-code' });
+  const device = h('input', { value: localStorage.getItem('device-label') ?? '', placeholder: 'مثال: هاتف أحمد', maxlength: 60 });
+  show(h('h1', { class: 'center' }, TITLE), h('div', { class: 'card' }, form(
+    [field('اسم المستخدم', user), field('كلمة المرور', pass), field('رمز التحقق', code, 'من تطبيق المصادقة'), field('اسم هذا الجهاز', device)], 'دخول', async () => {
+      localStorage.setItem('device-label', device.value);
+      const r = await api.login({ username: user.value.trim(), password: pass.value, totp: code.value.trim(), deviceLabel: device.value || 'هاتف' });
+      pass.value = '';
+      api.setToken(r.token);
+      await namesScreen({ token: r.token, user: r.user });
+    })),
+  link('أول مرة، أو نسيت كلمة المرور', () => accountScreen('create')));
+}
+
+// ---------------------------------------------------------------- accounts
+function accountScreen(mode) {
+  const code = codeBox('رمز الاسترداد');
+  const user = ltr({ maxlength: 32, placeholder: 'ahmed', autocomplete: 'username' });
+  const name = h('input', { maxlength: 60, placeholder: 'أحمد' });
+  const p1 = h('input', { type: 'password', autocomplete: 'new-password' }), p2 = h('input', { type: 'password', autocomplete: 'new-password' });
+  const create = mode === 'create';
+  show(h('h1', { class: 'center' }, create ? 'إنشاء حساب مسؤول' : 'استرداد حساب'),
+    h('div', { class: 'chips' }, [['create', 'حساب جديد'], ['reset', 'نسيت كلمة المرور']].map(([m, l]) => h('button', { type: 'button', 'aria-pressed': String(m === mode), onclick: () => accountScreen(m) }, l))),
+    h('div', { class: 'card' },
+      h('p', { class: 'small' }, create ? 'تحتاج إلى رمز الاسترداد المكتوب على الورقة، وإلى تطبيق مصادقة على الهاتف (مثل Google Authenticator).' : 'سيُلغى رمز التحقق القديم ويخرج الحساب من كل الأجهزة. استخدمه أيضاً إذا ضاع الهاتف أو تطبيق المصادقة.'),
+      form([field('رمز الاسترداد', code, 'من الورقة'), field('اسم المستخدم', user, 'حروف إنجليزية صغيرة أو أرقام'), create ? field('الاسم الظاهر', name) : null,
+        field('كلمة مرور جديدة', p1, '١٠ أحرف على الأقل'), field('تأكيد كلمة المرور', p2)], create ? 'إنشاء الحساب' : 'إعادة الضبط', async () => {
+        if (p1.value !== p2.value) throw problem('كلمتا المرور غير متطابقتين.');
+        const r = await api.post('/api/auth/setup', { mode, recoveryCode: code.value, username: user.value, displayName: name.value, role: 'admin', password: p1.value });
+        code.value = p1.value = p2.value = '';
+        totpScreen(r);
+      })),
+    link('رجوع لتسجيل الدخول', loginScreen),
+    link('استرجاع نسخة احتياطية على مشروع فاضي', restoreScreen));
+}
+function totpScreen(r) {
+  const key = r.totpKey.match(/.{4}/g).join(' ');
+  show(h('h1', { class: 'center' }, 'اربط تطبيق المصادقة'), h('div', { class: 'card' },
+    h('p', {}, 'الحساب ', h('strong', { class: 'num' }, r.username), ' جاهز. أضف هذا المفتاح إلى تطبيق المصادقة الآن، فلن يظهر مرة أخرى:'),
+    h('p', { class: 'num code center' }, key),
+    h('div', { class: 'actions' },
+      h('a', { class: 'btn block', href: r.totpUri }, 'فتح في تطبيق المصادقة'),
+      h('button', { class: 'block', onclick: async () => { await navigator.clipboard.writeText(r.totpKey); toast('تم نسخ المفتاح.'); setTimeout(() => navigator.clipboard.writeText('').catch(() => {}), 60_000); } }, 'نسخ المفتاح')),
+    h('p', { class: 'small muted' }, 'في التطبيق: إضافة حساب ← إدخال مفتاح الإعداد ← نوع المفتاح: حسب الوقت. لا تلتقط صورة للشاشة.'),
+    h('button', { class: 'primary block', onclick: loginScreen }, 'أضفته، سجّل الدخول')));
+}
+function restoreScreen() {
+  const code = codeBox('رمز الاسترداد');
+  const file = h('input', { type: 'file' });
+  show(h('h1', { class: 'center' }, 'استرجاع نسخة احتياطية'), h('div', { class: 'card' },
+    h('p', { class: 'small' }, 'يعمل فقط على مشروع جديد فاضي، ولا يمسح أي بيانات موجودة. تعود الحسابات بنفس كلمات المرور ورموز التحقق.'),
+    form([field('ملف النسخة الاحتياطية', file), field('رمز الاسترداد', code, 'من الورقة')], 'استرجاع', async () => {
+      const f = file.files?.[0];
+      if (!f) throw problem('اختر الملف أولاً.');
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      const r = await api.post('/api/restore', { recoveryCode: code.value, backup: btoa(s) });
+      toast(`تم الاسترجاع والتحقق (${r.rows} سجل). سجّل الدخول.`, 7000); loginScreen();
+    })), link('رجوع', () => accountScreen('create')));
+}
+
+// ---------------------------------------------------------------- names code
+async function namesScreen(session) {
+  const { settings } = await api.get('/api/me');
+  const next = async (secret) => { await vault.unlock(secret); pinScreen({ ...session, names: [...secret] }); };
+  if (settings.namesCheck) {
+    const code = codeBox('رمز الأسماء');
+    return show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
+      h('p', { class: 'small' }, 'أسماء المستثمرين وأرقامهم مشفّرة، ولا يقرأها إلا هاتف عليه هذا الرمز. يُكتب مرة واحدة على كل هاتف.'),
+      form([field('رمز الأسماء', code, 'من الورقة')], 'متابعة', async () => {
+        let secret; try { secret = await codeToSecret(code.value, 'names'); } catch { throw problem(errorText('NAMES_CODE_WRONG')); }
+        if (!await vault.checkSecret(secret, settings.namesCheck)) throw problem(errorText('NAMES_CODE_WRONG'));
+        code.value = ''; await next(secret);
+      })));
+  }
+  if (session.user.role !== 'admin') return show(h('div', { class: 'card warn' }, 'يجب أن يفتح المسؤول التطبيق أولاً ليختار رمز الأسماء.'), link('رجوع', loginScreen));
+  // first phone of a new installation: the code is created here, on the phone, and never leaves it except on paper
+  const secret = crypto.getRandomValues(new Uint8Array(SECRET_BYTES));
+  const text = await secretToCode(secret, 'names');
+  const again = codeBox('اكتب الرمز للتأكيد');
+  show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
+    h('p', {}, h('strong', {}, 'اكتب هذا الرمز على ورقتين، واحدة مع كل مسؤول:')),
+    h('p', { class: 'num code center' }, text),
+    h('p', { class: 'small' }, 'به فقط تُقرأ أسماء المستثمرين وأرقامهم. لو ضاع من الورق ومن الهاتفين معاً فلا يمكن لأحد استرجاع الأسماء (المبالغ لا تتأثر). ستحتاجه على الهاتف الثاني.'),
+    form([field('اكتبه من الورقة للتأكيد', again)], 'كتبته على الورق', async () => {
+      let typed = null; try { typed = await codeToSecret(again.value, 'names'); } catch { /* below */ }
+      if (!typed || typed.some((b, i) => b !== secret[i])) throw problem('ما كتبته لا يطابق الرمز الظاهر. راجع الورقة.');
+      try { await api.post('/api/names-check', { check: await vault.makeCheck(secret) }); } catch (e) {
+        if (e.code === 'NAMES_KEY_EXISTS') { toast(errorText(e.code), 7000); return namesScreen(session); } // the other admin was quicker
+        throw e;
+      }
+      await next(secret);
+    })));
+}
+
+// ---------------------------------------------------------------- PIN
+export function pinProblem(a, b) {
+  if (!/^\d{6,12}$/.test(a)) return 'الرمز يجب أن يكون ٦ أرقام على الأقل.';
+  if (/^(\d)\1+$/.test(a) || '01234567890123'.includes(a) || '98765432109876'.includes(a)) return 'رمز سهل التخمين. اختر رمزاً آخر.';
+  return a === b ? null : 'الرمزان غير متطابقين.';
+}
+function pinScreen(session) {
+  const p1 = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off' });
+  const p2 = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off' });
+  show(h('h1', { class: 'center' }, 'اختر رمز PIN'), h('div', { class: 'card' },
+    h('p', { class: 'small' }, 'يُطلب هذا الرمز كلما فتحت التطبيق. بدونه لا يمكن لأي شخص يأخذ الهاتف استخدام الحساب. لا تستخدم تاريخ ميلاد.'),
+    form([field('الرمز', p1), field('تأكيد الرمز', p2)], 'متابعة', async () => {
+      const bad = pinProblem(p1.value, p2.value); if (bad) throw problem(bad);
+      await store.setupPin(p1.value, session);
+      finish(session);
+    })));
+}
+export function lockScreen() {
+  store.lock(); vault.lock(); api.setToken(null);
+  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off', 'aria-label': 'رمز PIN' });
+  show(h('h1', { class: 'center' }, '🔒 أدخل رمز PIN'), h('div', { class: 'card' }, form([pin], 'فتح', async () => {
+    const typed = pin.value; pin.value = '';
+    let s; try { s = await store.unlock(typed); } catch (ex) {
+      if (ex.message === 'WIPED') { toast('تم مسح البيانات المحلية بعد ٥ محاولات خاطئة. سجّل الدخول من جديد.', 7000); return loginScreen(); }
+      throw problem(`رمز غير صحيح. المحاولات المتبقية: ${await store.pinTriesLeft()}`);
+    }
+    finish(s);
+  })), link('نسيت الرمز', async () => {
+    if (confirm('سيتم مسح البيانات المحلية من هذا الجهاز، وستحتاج إلى كلمة المرور ورمز التحقق ورمز الأسماء. متابعة؟')) { await store.wipe(); loginScreen(); }
+  }));
+  pin.focus();
+}

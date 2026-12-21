@@ -1,9 +1,13 @@
-// Talks to the server. Writes carry an Idempotency-Key, so a retry after a dropped connection never
-// records an operation twice. Reads are cached (encrypted) for offline viewing.
+// Talks to the server. Personal texts are encrypted here on the way out and decrypted on the way in (vault.js).
+// Writes carry an Idempotency-Key, so a retry after a dropped connection never records an operation twice.
+// Reads are cached (encrypted with the PIN) for offline viewing.
 import * as store from './store.js';
+import * as vault from './vault.js';
+import { API } from './config.js';
+import { normalizePhone } from '../shared/import.js';
 
-let proof = null;
-export const setProof = (p) => { proof = p; };
+let token = null;
+export const setToken = (t) => { token = t; };
 export const state = { online: navigator.onLine, lastSync: null, fromCache: false };
 const listeners = new Set();
 export const onState = (fn) => listeners.add(fn);
@@ -13,25 +17,36 @@ addEventListener('offline', () => { state.online = false; emit(); });
 
 export class ApiError extends Error { constructor(code, status, details) { super(code); this.code = code; this.status = status; this.details = details; } }
 
-async function call(method, url, body, idemKey) {
-  const headers = { 'content-type': 'application/json' };
-  if (proof) headers['x-session-proof'] = proof;
-  if (method !== 'GET') headers['idempotency-key'] = idemKey ?? crypto.randomUUID();
+/** The server cannot read personal texts, so their rules are checked here, before they are encrypted. */
+const bad = (code) => { throw new ApiError(code, 0); };
+const RULES = {
+  name: (v) => { const s = String(v ?? '').trim().replace(/\s+/g, ' '); return s.length < 2 || s.length > 120 ? bad('INVALID_NAME') : s; },
+  phone: (v) => { const p = normalizePhone(v); return p === undefined ? bad('INVALID_PHONE') : p; },
+  notes: (v) => { const s = String(v ?? '').trim(); return s.length > 2000 ? bad('INVALID_NOTES') : s || null; },
+  note: (v) => { const s = String(v ?? '').trim(); return s.length > 500 ? bad('INVALID_NOTE') : s || null; },
+  reason: (v) => { const s = String(v ?? '').trim(); return s.length < 3 ? bad('REASON_REQUIRED') : s.slice(0, 500); },
+};
+const checkTexts = (body) => Object.fromEntries(Object.entries(body).map(([k, v]) => [k, RULES[k] && v !== undefined ? RULES[k](v) : v]));
+
+async function send(method, url, body, idemKey) {
+  const headers = {};
+  if (token) headers['x-session'] = token;
+  if (method !== 'GET') { headers['content-type'] = 'application/json'; headers['idempotency-key'] = idemKey ?? crypto.randomUUID(); }
+  const payload = method === 'GET' ? undefined : JSON.stringify(await vault.sealBody(checkTexts(body ?? {})));
   let res;
-  try {
-    res = await fetch(url, { method, headers, body: method === 'GET' ? undefined : JSON.stringify(body ?? {}), credentials: 'same-origin', cache: 'no-store' });
-  } catch {
+  try { res = await fetch(API + url, { method, headers, body: payload, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' }); } catch {
     state.online = false; emit();
     throw new ApiError(navigator.onLine ? 'NETWORK' : 'OFFLINE', 0);
   }
   if (!state.online) { state.online = true; emit(); }
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && url !== '/api/auth/login') onUnauthorized?.();
-    throw new ApiError(data.error ?? 'INTERNAL', res.status, data.details);
+    const e = await res.json().catch(() => ({}));
+    if (e.error === 'UNAUTHENTICATED') onUnauthorized?.();
+    throw new ApiError(e.error ?? (res.status >= 500 ? 'SERVER_DOWN' : 'INTERNAL'), res.status, e.details);
   }
-  return data;
+  return res;
 }
+const call = async (...a) => vault.openAll(await (await send(...a)).json());
 export let onUnauthorized = null;
 export const setOnUnauthorized = (fn) => { onUnauthorized = fn; };
 
@@ -43,7 +58,7 @@ export async function get(url) {
     store.cacheResponse(url, data).catch(() => {});
     return data;
   } catch (e) {
-    if (e.code === 'OFFLINE' || e.code === 'NETWORK') {
+    if (['OFFLINE', 'NETWORK', 'SERVER_DOWN'].includes(e.code)) {
       const c = await store.cachedResponse(url);
       if (c) { state.fromCache = c.at; emit(); return c.data; }
     }
@@ -51,6 +66,7 @@ export async function get(url) {
   }
 }
 /** Write: never queued silently. If offline, the caller offers to save a draft. */
-export function post(url, body, idemKey) { return call('POST', url, body, idemKey); }
-export function patch(url, body) { return call('PATCH', url, body); }
-export function login(body) { return call('POST', '/api/auth/login', body); }
+export const post = (url, body, idemKey) => call('POST', url, body, idemKey);
+export const patch = (url, body) => call('PATCH', url, body);
+export const login = (body) => call('POST', '/api/auth/login', body);
+export const download = async (url) => (await send('GET', url)).blob();
