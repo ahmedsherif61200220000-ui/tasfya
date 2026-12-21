@@ -2,7 +2,7 @@
 // Financial data is NEVER cached here: it is kept by the app itself, encrypted with the local PIN.
 const VERSION = 'shell-dev'; // the build writes a fingerprint of all the files here
 const SHELL = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png',
-  ...['app', 'api', 'config', 'ui', 'store', 'vault', 'setup', 'views', 'texts', 'xlsx', 'xlsx-read', 'import-view'].map((f) => `js/${f}.js`),
+  ...['boot', 'app', 'api', 'config', 'ui', 'store', 'vault', 'setup', 'views', 'texts', 'xlsx', 'xlsx-read', 'import-view'].map((f) => `js/${f}.js`),
   ...['money', 'dates', 'accounting', 'import', 'codes'].map((f) => `shared/${f}.js`)];
 
 self.addEventListener('install', (e) => {
@@ -17,6 +17,7 @@ self.addEventListener('fetch', (e) => {
   // network first (always the latest code when online), cache as fallback offline
   e.respondWith(fetch(e.request, { cache: 'no-cache' }).then((res) => {
     if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); }
-    return res;
+    // the host answers but is in trouble: the copy kept on the phone is better than a broken page
+    return res.status >= 500 ? caches.match(e.request).then((r) => r ?? res) : res;
   }).catch(() => caches.match(e.request).then((r) => r ?? caches.match('index.html'))));
 });
