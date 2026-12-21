@@ -6,7 +6,8 @@
 //      after it has been typed back from the paper
 //   3. gives the backup token to the private GitHub repository (through the `gh` tool, already signed in)
 //   4. stores the master secret in the function's environment, checks that the server answers, publishes the app
-// The token, the master secret and the code are kept in memory only: never written to disk, never printed or logged.
+// The token, the master secret and the code are kept in memory only: never written to disk, never printed or logged
+// (the window shows only the name of each step and its error message).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -130,7 +131,7 @@ $('b3').onclick = () => step(3, { typed: $('typed').value }, done);
 </script></body></html>`;
 
 /** Serves the page under an unguessable path; other web pages and other computers cannot reach the actions. */
-export function serve(setup, { port = 0 } = {}) {
+export function serve(setup, { port = 0, log = () => {} } = {}) {
   const secret = crypto.randomBytes(18).toString('base64url'), nonce = crypto.randomBytes(12).toString('base64');
   const server = http.createServer(async (req, res) => {
     const self = `127.0.0.1:${server.address().port}`;
@@ -142,14 +143,20 @@ export function serve(setup, { port = 0 } = {}) {
     if (req.method !== 'POST' || !['connect', 'deploy', 'install'].includes(name) || req.headers.origin !== `http://${self}`) return reply(404, 'text/plain', '');
     try {
       let body = ''; for await (const c of req) { body += c; if (body.length > 4096) throw new Problem('طلب كبير.'); }
-      reply(200, 'application/json', JSON.stringify(await setup[name](JSON.parse(body))));
-    } catch (e) { reply(400, 'application/json', JSON.stringify({ error: e instanceof Problem ? e.message : 'خطأ غير متوقع: ' + String(e.message).slice(0, 120) })); }
+      log(name + ': started');
+      const result = await setup[name](JSON.parse(body));
+      log(name + ': ok' + (result.done ? ', finished' : '')); // never the result itself: it can hold the code
+      reply(200, 'application/json', JSON.stringify(result));
+    } catch (e) {
+      const error = e instanceof Problem ? e.message : 'خطأ غير متوقع: ' + String(e.message).slice(0, 120);
+      log(name + ': ' + error); reply(400, 'application/json', JSON.stringify({ error }));
+    }
   });
   return new Promise((r) => server.listen(port, '127.0.0.1', () => r({ server, url: `http://127.0.0.1:${server.address().port}/${secret}/` })));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { server, url } = await serve(createSetup());
+  const { server, url } = await serve(createSetup(), { log: (t) => console.log(new Date().toISOString().slice(11, 19), t) });
   console.log('The set-up page opens in your browser. Keep this window open until it says it is finished (Ctrl+C to stop).');
   spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
   console.log('If it does not open, copy this address into your browser:\n' + url);

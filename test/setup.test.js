@@ -28,7 +28,7 @@ test('the uploaded function contains every file it imports, and nothing else fro
 });
 
 test('first set-up, then an update: the code must come back from the paper, secrets go only where they belong', async () => {
-  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = []; let uploaded = null, status = 'INACTIVE';
+  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = [], printed = []; let uploaded = null, status = 'INACTIVE';
   globalThis.Deno = { env: { get: (n) => env[n] }, serve() {} };
   const { handler } = await import('../server/edge.js');
   const fnUrl = await listen(async (req, res) => {
@@ -49,7 +49,7 @@ test('first set-up, then an update: the code must come back from the paper, secr
     return send(404, {});
   });
   const options = { supabase, functionsUrl: () => fnUrl, wait: 20, gh: async (args, input) => { gh.push([args.join(' '), input]); return ''; } };
-  const { server, url } = await serve(createSetup(options)); server.unref();
+  const { server, url } = await serve(createSetup(options), { log: (t) => printed.push(t) }); server.unref();
   const origin = new URL(url).origin;
   const post = async (name, body, headers = { origin }) => { const r = await fetch(url + name, { method: 'POST', headers, body: JSON.stringify(body) }); return { status: r.status, text: await r.text(), get data() { return JSON.parse(this.text); } }; };
 
@@ -83,6 +83,9 @@ test('first set-up, then an update: the code must come back from the paper, secr
   const token = deriveKeys(master).backupToken;
   assert.deepEqual(gh.filter(([a]) => a.startsWith('secret')), [['secret set BACKUP_TOKEN --repo ahmedsherif61200220000-ui/tasfya-backups', token]], 'the token goes through stdin, not the command line');
   assert.ok(!gh.some(([a]) => a.includes(token) || a.includes(master.toString('hex'))));
+
+  for (const secret of [TOKEN, code, master.toString('hex'), token]) assert.ok(!printed.join('\n').includes(secret), 'the window never shows a secret');
+  assert.ok(printed.includes('install: ok, finished') && printed.some((t) => /Resume project/.test(t)));
 
   // the installed server works: the paper code creates the first admin, only the app's own site may call it
   const headers = { 'content-type': 'application/json', origin: ORIGIN };
