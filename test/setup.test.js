@@ -28,7 +28,7 @@ test('the uploaded function contains every file it imports, and nothing else fro
 });
 
 test('first set-up, then an update: the code must come back from the paper, secrets go only where they belong', async () => {
-  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = []; let uploaded = null;
+  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = []; let uploaded = null, status = 'INACTIVE';
   globalThis.Deno = { env: { get: (n) => env[n] }, serve() {} };
   const { handler } = await import('../server/edge.js');
   const fnUrl = await listen(async (req, res) => {
@@ -39,7 +39,7 @@ test('first set-up, then an update: the code must come back from the paper, secr
     const send = (s, v) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(v)); };
     if (req.headers.authorization !== 'Bearer ' + TOKEN) return send(401, {});
     const body = await bodyOf(req);
-    if (req.url === '/v1/projects') return send(200, [{ id: REF, name: 'tasfya', region: 'eu-central-1', status: 'ACTIVE_HEALTHY' }]);
+    if (req.url === '/v1/projects') return send(200, [{ id: REF, name: 'tasfya', region: 'eu-central-1', status }]);
     if (req.url === `/v1/projects/${REF}/secrets` && req.method === 'GET') return send(200, secrets.map((x) => ({ name: x.name, value: 'digest' })));
     if (req.url === `/v1/projects/${REF}/secrets`) { for (const x of JSON.parse(body)) { secrets.push(x); env[x.name] = x.value; } return send(201, null); }
     if (req.url === `/v1/projects/${REF}/functions/deploy?slug=api`) {
@@ -63,6 +63,9 @@ test('first set-up, then an update: the code must come back from the paper, secr
   assert.equal((await post('connect', { token: 'wrong' })).status, 400);
   assert.match((await post('connect', { token: 'sbp_' + 'b'.repeat(40) })).data.error, /غير صحيح/);
   assert.deepEqual((await post('connect', { token: TOKEN })).data.projects.map((p) => p.ref), [REF]);
+  assert.match((await post('deploy', { ref: REF })).data.error, /Resume project/);
+  status = 'COMING_UP'; assert.match((await post('deploy', { ref: REF })).data.error, /COMING_UP/);
+  assert.equal(uploaded, null); status = 'ACTIVE_HEALTHY';
   const { code } = (await post('deploy', { ref: REF })).data;
   assert.deepEqual(uploaded.meta, { name: 'api', entrypoint_path: 'server/edge.js', import_map_path: 'server/deno.json', verify_jwt: false });
   assert.deepEqual(uploaded.files.sort(), functionFiles().sort());

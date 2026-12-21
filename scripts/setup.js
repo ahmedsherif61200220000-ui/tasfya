@@ -64,7 +64,8 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       if (!/^[a-z0-9]{10,40}$/.test(ref ?? '')) throw new Problem('اختر المشروع أولاً.');
       const p = (await call('GET', '/v1/projects')).find((x) => (x.ref ?? x.id) === ref);
       if (!p) throw new Problem('المشروع غير موجود.');
-      if (p.status !== 'ACTIVE_HEALTHY') throw new Problem('المشروع متوقف أو لم يجهز بعد. افتحه من موقع Supabase وشغّله ثم حاول مرة أخرى.');
+      if (['INACTIVE', 'PAUSING', 'PAUSE_FAILED'].includes(p.status)) throw new Problem('المشروع متوقف. افتحه من موقع Supabase، واضغط Resume project، وانتظر حتى يعمل (بضع دقائق)، ثم اضغط "رفع الخادم" مرة أخرى.');
+      if (p.status !== 'ACTIVE_HEALTHY') throw new Problem(`المشروع لم يجهز بعد (${p.status}). انتظر دقيقتين ثم اضغط "رفع الخادم" مرة أخرى.`);
       s.ref = ref;
       s.update = (await call('GET', `/v1/projects/${ref}/secrets`)).some((x) => x.name === 'TASFYA_MASTER');
       const form = new FormData();
