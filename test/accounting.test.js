@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { parseMoney, parseRate, formatMoney, formatRate, divRound, monthlyProfit } from '../shared/money.js';
 import { addMonths, wholeMonthsBetween, isValidDate, diffDays } from '../shared/dates.js';
 import {
-  buildCycle, cycleOrdinary, cycleInstallments, computeTasfya, settlementOutstanding,
-  checkSettlementMovement, installmentStatus, accruedToDate, liquidityForecast, validateDepositTerms, RuleError,
+  buildCycles, cycleOrdinary, cycleInstallments, computeTasfya, settlementOutstanding, firstProfitMonth, monthIndex, payDayIn,
+  checkSettlementMovement, installmentStatus, accruedToDate, liquidityForecast, validateDepositTerms, checkWithdrawal, expenseMonths, RuleError,
 } from '../shared/accounting.js';
 
 const E = (n) => BigInt(n) * 100n; // EGP -> piasters
+const cyc = (d, opts = {}) => buildCycles(d, { until: d.startDate, ...opts });
+const first = (d, opts) => cyc(d, opts)[0];
 const dep = (o = {}) => ({ startDate: '2025-01-01', tasfyaMonths: 12, payout: 'monthly', principal: E(100000), ratePpm: 16000n, ...o });
 
 // ---------- money ----------
@@ -51,12 +53,13 @@ test('formatMoney', () => {
   assert.equal(formatMoney(E(9600), { sign: true }), '+9,600');
   assert.equal(formatMoney(E(1600), { digits: 'arab' }), '١٬٦٠٠');
 });
-test('monthly profit with rounding to the piaster', () => {
+test('monthly profit is rounded to the nearest pound, half up (Q-8)', () => {
   assert.equal(monthlyProfit(E(100000), 16000n), E(1600));
-  assert.equal(monthlyProfit(E(200000), 32000n), E(6400));
-  assert.equal(monthlyProfit(3333n, 16000n), 53n); // 53.328 -> 53
-  assert.equal(monthlyProfit(3125n, 16000n), 50n); // exactly 50
-  assert.equal(monthlyProfit(3157n, 16000n), 51n); // 50.512 -> 51
+  assert.equal(monthlyProfit(E(63250), 16000n), E(1012)); // exactly 1,012
+  assert.equal(monthlyProfit(E(63270), 16000n), E(1012)); // 1,012.32
+  assert.equal(monthlyProfit(E(63290), 16000n), E(1013)); // 1,012.64
+  assert.equal(monthlyProfit(E(31250) / 1000n * 1n, 16000n), E(1)); // 31.25 x 1.6% = 0.50 -> 1
+  assert.equal(monthlyProfit(E(31), 16000n), 0n); // 0.496 -> 0
 });
 
 // ---------- dates ----------
@@ -86,49 +89,49 @@ test('date validation', () => {
 
 // ---------- spec examples ----------
 test('spec: 100,000 at 1.6% -> 1,600/month, 9,600 in 6 months, 19,200 in 12', () => {
-  const c12 = buildCycle(dep(), null);
+  const c12 = first(dep());
   assert.equal(cycleOrdinary(c12).monthly, E(1600));
   assert.equal(cycleOrdinary(c12).total, E(19200));
-  const c6 = buildCycle(dep({ tasfyaMonths: 6 }), null);
+  const c6 = first(dep({ tasfyaMonths: 6 }));
   assert.equal(cycleOrdinary(c6).total, E(9600));
 });
 test('spec: positive Tasfya (+9,600)', () => {
-  const t = computeTasfya(buildCycle(dep(), null), E(150000), E(19200));
+  const t = computeTasfya(first(dep()), E(150000), E(19200));
   assert.equal(t.recalculated, E(28800));
   assert.equal(t.theoretical, E(9600));
   assert.equal(t.settlement, E(9600));
   assert.equal(t.outcome, 'PAY_INVESTOR');
 });
 test('spec: negative Tasfya (-3,840)', () => {
-  const t = computeTasfya(buildCycle(dep(), null), E(80000), E(19200));
+  const t = computeTasfya(first(dep()), E(80000), E(19200));
   assert.equal(t.recalculated, E(15360));
   assert.equal(t.theoretical, -E(3840));
   assert.equal(t.settlement, -E(3840));
   assert.equal(t.outcome, 'INVESTOR_RETURNS');
 });
 test('spec: incomplete payments -> company still owes 5,360', () => {
-  const t = computeTasfya(buildCycle(dep(), null), E(80000), E(10000));
+  const t = computeTasfya(first(dep()), E(80000), E(10000));
   assert.equal(t.theoretical, -E(3840));
   assert.equal(t.settlement, E(5360));
   assert.equal(t.unpaidOrdinary, E(9200));
   assert.equal(t.outcome, 'PAY_INVESTOR');
 });
 test('zero Tasfya when work value equals principal and all paid', () => {
-  const t = computeTasfya(buildCycle(dep(), null), E(100000), E(19200));
+  const t = computeTasfya(first(dep()), E(100000), E(19200));
   assert.equal(t.settlement, 0n);
   assert.equal(t.theoretical, 0n);
   assert.equal(t.outcome, 'NONE');
 });
 test('6-month Tasfya', () => {
-  const c = buildCycle(dep({ tasfyaMonths: 6 }), null);
+  const c = first(dep({ tasfyaMonths: 6 }));
   const t = computeTasfya(c, E(150000), E(9600));
   assert.equal(t.recalculated, E(14400));
   assert.equal(t.settlement, E(4800));
 });
 test('spec: multiple deposits, different rates -> 350,000 capital, 8,800/month', () => {
-  const a = buildCycle(dep({ startDate: '2025-01-01' }), null);
-  const b = buildCycle(dep({ startDate: '2025-04-01', principal: E(50000) }), null);
-  const c = buildCycle(dep({ startDate: '2025-06-01', principal: E(200000), ratePpm: 32000n }), null);
+  const a = first(dep({ startDate: '2025-01-01' }));
+  const b = first(dep({ startDate: '2025-04-01', principal: E(50000) }));
+  const c = first(dep({ startDate: '2025-06-01', principal: E(200000), ratePpm: 32000n }));
   const cap = a.principal + b.principal + c.principal;
   const monthly = [a, b, c].map((x) => cycleOrdinary(x).monthly).reduce((s, x) => s + x, 0n);
   assert.equal(cap, E(350000));
@@ -138,89 +141,144 @@ test('spec: multiple deposits, different rates -> 350,000 capital, 8,800/month',
   assert.equal(c.endDate, '2026-06-01');
 });
 test('custom rate', () => {
-  const c = buildCycle(dep({ ratePpm: parseRate('2.25') }), null);
+  const c = first(dep({ ratePpm: parseRate('2.25') }));
   assert.equal(cycleOrdinary(c).monthly, E(2250));
 });
 
-// ---------- cycles & installments ----------
-test('cycle chain: dates anchored on deposit date, end of month', () => {
-  const d = dep({ startDate: '2024-08-31', tasfyaMonths: 6 });
-  const c1 = buildCycle(d, null);
-  const c2 = buildCycle(d, c1);
-  const c3 = buildCycle(d, c2);
-  assert.deepEqual([c1.startDate, c1.endDate], ['2024-08-31', '2025-02-28']);
-  assert.deepEqual([c2.startDate, c2.endDate], ['2025-02-28', '2025-08-31']);
-  assert.equal(c3.endDate, '2026-02-28');
+// ---------- profit months, cycles & installments ----------
+test('a deposit made during a month earns from the next month; on the 1st it earns the whole month', () => {
+  assert.equal(firstProfitMonth('2026-01-15'), '2026-02-01');
+  assert.equal(firstProfitMonth('2026-01-31'), '2026-02-01');
+  assert.equal(firstProfitMonth('2025-12-02'), '2026-01-01');
+  assert.equal(firstProfitMonth('2026-01-01'), '2026-01-01');
+  assert.equal(monthIndex({ startDate: '2026-01-15' }, '2026-01-20'), 0);
+  assert.equal(monthIndex({ startDate: '2026-01-15' }, '2026-02-28'), 0);
+  assert.equal(monthIndex({ startDate: '2026-01-15' }, '2027-03-01'), 13);
 });
-test('monthly installments', () => {
-  const d = dep({ startDate: '2024-01-31' });
-  const inst = cycleInstallments(buildCycle(d, null), d);
-  assert.equal(inst.length, 12);
-  assert.equal(inst[0].dueDate, '2024-02-29');
-  assert.equal(inst[1].dueDate, '2024-03-31');
-  assert.ok(inst.every((i) => i.amount === E(1600)));
+test('owner example: deposit 15 January, Tasfya every 6 months -> February to July, profit paid on the 1st of the next month', () => {
+  const d = dep({ startDate: '2026-01-15', tasfyaMonths: 6 });
+  const [c1, c2, c3] = buildCycles(d, { until: '2027-02-01' });
+  assert.deepEqual([c1.startDate, c1.lastDay, c1.endDate], ['2026-02-01', '2026-07-31', '2026-08-01']);
+  assert.deepEqual([c2.startDate, c2.lastDay], ['2026-08-01', '2027-01-31']);
+  assert.equal(c3.startDate, '2027-02-01');
+  const inst = cycleInstallments(c1, d);
+  assert.equal(inst.length, 6);
+  assert.deepEqual([inst[0].period, inst[0].dueDate], ['2026-02', '2026-03-01']);
+  assert.deepEqual([inst[5].period, inst[5].dueDate], ['2026-07', '2026-08-01']);
 });
-test('annual installments: one per 12-month cycle; with 6-month Tasfya due at cycle end', () => {
+test('one pay day for everybody, taken from the settings', () => {
+  const d1 = dep({ startDate: '2026-01-03' }), d2 = dep({ startDate: '2026-01-28', principal: E(5000) });
+  for (const day of [1, 5, 28]) {
+    const a = cycleInstallments(first(d1), d1, day), b = cycleInstallments(first(d2), d2, day);
+    assert.deepEqual(a.map((i) => i.dueDate), b.map((i) => i.dueDate));
+    assert.equal(a[0].dueDate, '2026-03-' + String(day).padStart(2, '0'));
+  }
+  for (const bad of [0, 29, 31, 1.5, '5']) assert.throws(() => payDayIn('2026-02-01', bad), /INVALID_PAYOUT_DAY/);
+});
+test('annual installments: one per 12-month cycle; with a 6-month Tasfya one per cycle', () => {
   const d12 = dep({ payout: 'annual' });
-  const i12 = cycleInstallments(buildCycle(d12, null), d12);
+  const i12 = cycleInstallments(first(d12), d12);
   assert.equal(i12.length, 1);
   assert.equal(i12[0].amount, E(19200));
   assert.equal(i12[0].dueDate, '2026-01-01');
   const d6 = dep({ payout: 'annual', tasfyaMonths: 6 });
-  const i6 = cycleInstallments(buildCycle(d6, null), d6);
+  const i6 = cycleInstallments(first(d6), d6);
   assert.equal(i6.length, 1);
   assert.equal(i6[0].amount, E(9600));
   assert.equal(i6[0].dueDate, '2025-07-01');
 });
 test('installment status with partial payment', () => {
   const d = dep();
-  const inst = cycleInstallments(buildCycle(d, null), d);
-  const st = installmentStatus(inst, new Map([[1, E(1600)], [2, E(600)]]), '2025-03-05');
+  const st = installmentStatus(cycleInstallments(first(d), d), new Map([[1, E(1600)], [2, E(600)]]), '2025-03-05');
   assert.equal(st[0].status, 'paid');
   assert.equal(st[1].status, 'partial_overdue');
   assert.equal(st[1].remaining, E(1000));
   assert.equal(st[2].status, 'upcoming'); // due 2025-04-01
 });
-test('accrued to date counts whole months only', () => {
+test('accrued to date counts finished months only', () => {
   const d = dep({ payout: 'annual' });
-  const c = buildCycle(d, null);
-  assert.equal(accruedToDate(c, d, '2025-01-31'), 0n);
-  assert.equal(accruedToDate(c, d, '2025-02-01'), E(1600));
-  assert.equal(accruedToDate(c, d, '2025-07-15'), E(9600));
-  assert.equal(accruedToDate(c, d, '2027-01-01'), E(19200)); // capped at cycle length
-  const c2 = buildCycle(d, c);
-  assert.equal(accruedToDate(c2, d, '2026-03-01'), E(3200));
+  const [c1, c2] = buildCycles(d, { until: '2026-01-01' });
+  assert.equal(accruedToDate(c1, '2025-01-31'), 0n);
+  assert.equal(accruedToDate(c1, '2025-02-01'), E(1600));
+  assert.equal(accruedToDate(c1, '2025-07-15'), E(9600));
+  assert.equal(accruedToDate(c1, '2027-01-01'), E(19200)); // capped at the cycle
+  assert.equal(accruedToDate(c2, '2026-03-01'), E(3200));
 });
 
-// ---------- term changes (take effect at cycle boundary) ----------
-test('partial withdrawal reduces next cycle principal; history untouched', () => {
-  const d = dep();
-  const c1 = buildCycle(d, null);
-  const c2 = buildCycle(d, c1, [{ effectiveCycleNo: 2, type: 'WITHDRAW_PARTIAL', amount: E(30000) }]);
-  assert.equal(c1.principal, E(100000));
-  assert.equal(c2.principal, E(70000));
-  assert.equal(cycleOrdinary(c2).monthly, E(1120));
+// ---------- rate changes: from the next cycle ----------
+test('rate change applies from its cycle on, never before', () => {
+  const cs = buildCycles(dep(), { rateChanges: [{ effectiveCycleNo: 2, ratePpm: 32000n }, { effectiveCycleNo: 4, ratePpm: 20000n }], until: '2029-01-01' });
+  assert.deepEqual(cs.map((c) => c.ratePpm), [16000n, 32000n, 32000n, 20000n, 20000n]);
 });
-test('full withdrawal ends the deposit', () => {
-  const d = dep();
-  const c1 = buildCycle(d, null);
-  assert.equal(buildCycle(d, c1, [{ effectiveCycleNo: 2, type: 'WITHDRAW_FULL' }]), null);
+
+// ---------- withdrawals: at once ----------
+const ctxW = (o = {}) => ({ withdrawals: [], today: '2026-06-20', payoutDay: 1, ...o });
+test('partial withdrawal: the profit of its month is on what is left (Q-3b)', () => {
+  const d = dep({ startDate: '2025-12-10', tasfyaMonths: 6 }); // profit months: January to June 2026
+  const w = { type: 'PARTIAL', amount: E(50000), date: '2026-03-20' };
+  assert.equal(checkWithdrawal(d, ctxW(), w), E(50000));
+  const [c] = buildCycles(d, { withdrawals: [w], until: '2026-03-20' });
+  assert.deepEqual(cycleOrdinary(c).perMonth, [E(1600), E(1600), E(800), E(800), E(800), E(800)]);
+  assert.equal(c.principal, E(50000));
+  assert.equal(c.cut, false); // the Tasfya still happens
+  // Tasfya: work value x rate x months - what was paid
+  assert.equal(computeTasfya(c, E(60000), E(6400)).settlement, E(960 * 6 - 6400));
 });
-test('rate change effective from next cycle only', () => {
-  const d = dep();
-  const c1 = buildCycle(d, null);
-  const c2 = buildCycle(d, c1, [{ effectiveCycleNo: 2, type: 'RATE', ratePpm: 32000n }]);
-  assert.equal(c1.ratePpm, 16000n);
-  assert.equal(c2.ratePpm, 32000n);
-  const c3 = buildCycle(d, c2);
-  assert.equal(c3.ratePpm, 32000n);
+test('full withdrawal: no profit for its month and no Tasfya; earlier months stay due (Q-3)', () => {
+  const d = dep({ startDate: '2025-12-10', tasfyaMonths: 6 });
+  const w = { type: 'FULL', date: '2026-04-02' };
+  assert.equal(checkWithdrawal(d, ctxW(), w), E(100000));
+  const cs = buildCycles(d, { withdrawals: [w], until: '2027-12-01' });
+  assert.equal(cs.length, 1);
+  assert.equal(cs[0].cut, true);
+  assert.equal(cycleOrdinary(cs[0]).total, E(4800)); // January, February, March
+  assert.deepEqual(cycleInstallments(cs[0], d).map((i) => i.dueDate), ['2026-02-01', '2026-03-01', '2026-04-01']);
+  assert.throws(() => computeTasfya(cs[0], E(1), 0n), /CYCLE_WITHOUT_TASFYA/);
 });
-test('invalid term changes are refused', () => {
-  const d = dep();
-  const c1 = buildCycle(d, null);
-  assert.throws(() => buildCycle(d, c1, [{ effectiveCycleNo: 2, type: 'WITHDRAW_PARTIAL', amount: E(100000) }]), /WITHDRAW_AMOUNT_INVALID/);
-  assert.throws(() => buildCycle(d, c1, [{ effectiveCycleNo: 3, type: 'RATE', ratePpm: 1n }]), /CHANGE_WRONG_CYCLE/);
-  assert.throws(() => buildCycle(d, null, [{ effectiveCycleNo: 1, type: 'RATE', ratePpm: 1n }]), /CHANGE_ON_FIRST_CYCLE/);
+test('full withdrawal in the first month of a new cycle leaves the finished cycle with its Tasfya', () => {
+  const d = dep({ startDate: '2025-12-10', tasfyaMonths: 6 });
+  const cs = buildCycles(d, { withdrawals: [{ type: 'FULL', date: '2026-07-05' }], until: '2027-12-01' });
+  assert.equal(cs.length, 1);
+  assert.equal(cs[0].cut, false);
+});
+test('withdrawal before the first profit month: nothing was earned', () => {
+  const d = dep({ startDate: '2026-01-15' });
+  const [c] = buildCycles(d, { withdrawals: [{ type: 'FULL', date: '2026-01-20' }], until: '2026-06-01' });
+  assert.equal(cycleOrdinary(c).total, 0n);
+  assert.deepEqual(cycleInstallments(c, d), []);
+});
+test('annual payout cut by a full withdrawal pays the finished months only', () => {
+  const d = dep({ startDate: '2025-12-10', payout: 'annual' });
+  const [c] = buildCycles(d, { withdrawals: [{ type: 'FULL', date: '2026-04-15' }], until: '2026-06-01' });
+  const inst = cycleInstallments(c, d);
+  assert.equal(inst.length, 1);
+  assert.deepEqual([inst[0].amount, inst[0].months, inst[0].dueDate], [E(4800), 3, '2026-04-01']);
+});
+test('withdrawals that make no sense are refused', () => {
+  const d = dep({ startDate: '2025-12-10', tasfyaMonths: 6 });
+  const bad = (code, w, o) => assert.throws(() => checkWithdrawal(d, ctxW(o), w), new RegExp(code));
+  bad('WITHDRAW_AMOUNT_INVALID', { type: 'PARTIAL', amount: E(100000), date: '2026-03-01' });
+  bad('WITHDRAW_AMOUNT_INVALID', { type: 'PARTIAL', amount: 0n, date: '2026-03-01' });
+  bad('DATE_IN_FUTURE', { type: 'FULL', date: '2026-06-21' });
+  bad('DATE_BEFORE_DEPOSIT', { type: 'FULL', date: '2025-12-09' });
+  bad('WITHDRAWAL_BEFORE_LAST', { type: 'FULL', date: '2026-02-01' }, { withdrawals: [{ type: 'PARTIAL', amount: E(1), date: '2026-03-01' }] });
+  bad('DEPOSIT_ENDED', { type: 'FULL', date: '2026-04-01' }, { withdrawals: [{ type: 'FULL', date: '2026-03-01' }] });
+  // April's profit (installment 4) is already paid: a withdrawal dated in April would make it an overpayment
+  bad('PROFIT_PAID_AFTER_WITHDRAWAL', { type: 'FULL', date: '2026-04-10' }, { paidByCycle: new Map([[1, new Map([[4, E(1600)]])]]) });
+  bad('PROFIT_PAID_AFTER_WITHDRAWAL', { type: 'PARTIAL', amount: E(50000), date: '2026-04-10' }, { paidByCycle: new Map([[1, new Map([[5, E(1600)]])]]) });
+  checkWithdrawal(d, ctxW({ paidByCycle: new Map([[1, new Map([[3, E(1600)]])]]) }), { type: 'FULL', date: '2026-04-10' });
+  bad('CYCLE_CLOSED', { type: 'FULL', date: '2026-06-30' }, { today: '2026-07-10', closedCycles: new Set([1]) });
+  checkWithdrawal(d, ctxW({ today: '2026-07-10', closedCycles: new Set([1]) }), { type: 'FULL', date: '2026-07-01' });
+});
+
+// ---------- fixed monthly expenses ----------
+test('fixed expense: due on the pay day of each month; a new amount applies to every unpaid month', () => {
+  const ex = { amount: E(500), startMonth: '2026-01', endMonth: null };
+  const m = expenseMonths(ex, new Map([['2026-01', E(300)]]), { until: '2026-03-31', today: '2026-03-02', payoutDay: 5 });
+  assert.deepEqual(m.map((x) => [x.period, x.dueDate, x.amount, x.status]), [
+    ['2026-01', '2026-01-05', E(300), 'paid'], ['2026-02', '2026-02-05', E(500), 'overdue'], ['2026-03', '2026-03-05', E(500), 'upcoming']]);
+  assert.equal(expenseMonths({ ...ex, endMonth: '2026-02' }, new Map(), { until: '2026-12-31', today: '2026-12-01' }).length, 2);
+  assert.equal(expenseMonths({ ...ex, startMonth: '2027-01' }, new Map(), { until: '2026-12-31', today: '2026-12-01' }).length, 0);
 });
 test('deposit term validation', () => {
   const ok = { principal: E(1), ratePpm: 16000n, startDate: '2025-01-01', payout: 'monthly', tasfyaMonths: 6 };
@@ -246,7 +304,7 @@ test('settlement outstanding and over-payment protection', () => {
 // ---------- large amounts ----------
 test('very large amounts stay exact (beyond 2^53)', () => {
   const big = parseMoney('9,000,000,000,000'); // 9 trillion EGP
-  const c = buildCycle(dep({ principal: big, ratePpm: parseRate('3.2') }), null);
+  const c = first(dep({ principal: big, ratePpm: parseRate('3.2') }));
   assert.equal(cycleOrdinary(c).monthly, E(288000000000));
   const t = computeTasfya(c, big * 2n, 0n);
   assert.equal(t.recalculated, E(288000000000) * 2n * 12n);
@@ -259,7 +317,7 @@ test('forecast: refunds never count as cash; shortfall detected; tasfya counted 
     { category: 'PROFIT_DUE', dueDate: '2025-01-01', amount: E(1000) }, // overdue
     { category: 'PROFIT_DUE', dueDate: '2025-01-05', amount: E(2000) },
     { category: 'REFUND_RECEIVABLE', dueDate: '2025-01-03', amount: E(50000) },
-    { category: 'CAPITAL_WITHDRAWAL', dueDate: '2025-02-20', amount: E(10000) },
+    { category: 'EXPENSE_DUE', dueDate: '2025-02-20', amount: E(10000) },
     { category: 'TASFYA_PENDING', dueDate: '2025-01-20', amount: 0n },
   ];
   const f = liquidityForecast(items, E(5000), '2025-01-02');
@@ -283,7 +341,7 @@ test(`property: Tasfya identities hold for random inputs (seed ${SEED})`, () => 
     const ratePpm = BigInt(1 + Math.floor(r() * 100000));
     const months = r() < 0.5 ? 6 : 12;
     const d = dep({ principal, ratePpm, tasfyaMonths: months, startDate: addMonths('2024-01-31', Math.floor(r() * 30)) });
-    const c = buildCycle(d, null);
+    const c = first(d);
     const ord = cycleOrdinary(c);
     const work = BigInt(Math.floor(r() * 2e9)) * 100n;
     const paid = BigInt(Math.floor(r() * Number(ord.total + 1n)));
@@ -302,21 +360,40 @@ test(`property: Tasfya identities hold for random inputs (seed ${SEED})`, () => 
   }
 });
 
-test(`property: cycles tile the timeline with no gaps or overlaps (seed ${SEED})`, () => {
+test(`property: cycles tile the timeline; withdrawals never raise profit and count once (seed ${SEED})`, () => {
   const r = rng(SEED + 1);
-  for (let i = 0; i < 300; i++) {
-    const d = dep({ startDate: addMonths('2024-01-29', Math.floor(r() * 40)), tasfyaMonths: r() < 0.5 ? 6 : 12 });
-    let prev = null;
-    let principal = d.principal;
-    for (let n = 1; n <= 10; n++) {
-      const changes = [];
-      if (n > 1 && r() < 0.3 && principal > E(2)) { const a = E(1); changes.push({ effectiveCycleNo: n, type: 'WITHDRAW_PARTIAL', amount: a }); principal -= a; }
-      const c = buildCycle(d, prev, changes);
-      if (prev) assert.equal(c.startDate, prev.endDate);
-      assert.equal(c.principal, principal);
-      assert.ok(c.endDate > c.startDate);
-      prev = c;
+  for (let i = 0; i < 1000; i++) {
+    const d = dep({ startDate: addMonths('2024-01-01', Math.floor(r() * 40)).slice(0, 8) + String(1 + Math.floor(r() * 28)).padStart(2, '0'), tasfyaMonths: r() < 0.5 ? 6 : 12, payout: r() < 0.5 ? 'monthly' : 'annual' });
+    const until = addMonths(d.startDate, 40);
+    const withdrawals = [];
+    let date = d.startDate, left = d.principal;
+    while (r() < 0.6) {
+      date = addMonths(date, Math.floor(r() * 10)); if (date > until) break;
+      const w = r() < 0.2 ? { type: 'FULL', date } : { type: 'PARTIAL', amount: E(1 + Math.floor(r() * 20000)), date };
+      if (w.type === 'PARTIAL' && w.amount >= left) break;
+      const taken = checkWithdrawal(d, { withdrawals, today: until, payoutDay: 1 }, w);
+      left -= taken; withdrawals.push(w);
+      if (w.type === 'FULL') break;
     }
+    const cs = buildCycles(d, { withdrawals, until }), plain = buildCycles(d, { until });
+    for (let k = 0; k < cs.length; k++) {
+      if (k) assert.equal(cs[k].startDate, cs[k - 1].endDate);
+      assert.equal(cs[k].startDate, plain[k].startDate);
+      assert.ok(cycleOrdinary(cs[k]).total <= cycleOrdinary(plain[k]).total);
+      if (cs[k].cut) assert.equal(k, cs.length - 1);
+      const inst = cycleInstallments(cs[k], d);
+      assert.equal(inst.reduce((s, x) => s + x.amount, 0n), cycleOrdinary(cs[k]).total);
+    }
+    // independent recomputation, month by month
+    let expected = 0n, got = cs.reduce((s, c) => s + cycleOrdinary(c).total, 0n);
+    const months = cs.length * d.tasfyaMonths;
+    for (let m = 0; m < months; m++) {
+      const lastDay = addMonths(firstProfitMonth(d.startDate), m + 1);
+      let p = d.principal;
+      for (const w of withdrawals) if (w.date < lastDay) p = w.type === 'FULL' ? 0n : p - w.amount;
+      expected += monthlyProfit(p, d.ratePpm);
+    }
+    assert.equal(got, expected);
   }
 });
 

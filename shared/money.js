@@ -80,10 +80,10 @@ export function formatRate(ppm) {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
-/** Monthly profit for a base amount at a monthly rate, rounded to the piaster. */
+/** Monthly profit for a base amount at a monthly rate, rounded to the nearest whole pound (half up). */
 export function monthlyProfit(base, ratePpm) {
   if (base < 0n) throw new RangeError('base must be >= 0');
-  return divRound(base * ratePpm, PPM);
+  return divRound(base * ratePpm, PPM * PIASTERS_PER_UNIT) * PIASTERS_PER_UNIT;
 }
 
 export class MoneyError extends Error {

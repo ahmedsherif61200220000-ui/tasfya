@@ -1,9 +1,10 @@
-// Excel import rules, shared by the phone (preview) and the server (which re-validates everything itself).
-// One sheet row = one deposit. The date is the START OF THE CURRENT CYCLE: older history stays outside the system
-// (D-15), so an imported deposit never needs past Tasfya closures.
+// Excel import rules. The phone reads the names (it alone can), matches them to existing investors and groups the
+// rows; the server re-validates every amount, rate, date and count itself (importTerms).
+// One sheet row = one deposit. The date is the deposit date, or the START OF THE CURRENT CYCLE for an old deposit:
+// older history stays outside the system (D-15), so an imported deposit never needs past Tasfya closures.
 import { normalizeDigits, parseMoney, parseRate } from './money.js';
-import { isValidDate, addMonths, compareDates, fmt } from './dates.js';
-import { validateDepositTerms, buildCycle, cycleInstallments, PAYOUT } from './accounting.js';
+import { isValidDate, compareDates, fmt } from './dates.js';
+import { validateDepositTerms, buildCycles, cycleInstallments, PAYOUT } from './accounting.js';
 
 export const MAX_IMPORT_ROWS = 500;
 
@@ -14,10 +15,10 @@ export const IMPORT_COLUMNS = [
   { key: 'investorNotes', title: 'ملاحظات المستثمر', match: ['ملاحظاتالمستثمر'] },
   { key: 'amount', title: 'المبلغ', required: true, match: ['مبلغ', 'راسالمال', 'amount', 'principal'] },
   { key: 'rate', title: 'النسبة الشهرية %', required: true, match: ['نسبه', 'rate'] },
-  { key: 'startDate', title: 'تاريخ بداية الدورة الحالية', required: true, match: ['تاريخ', 'date'] },
+  { key: 'startDate', title: 'تاريخ الإيداع أو بداية الدورة الحالية', required: true, match: ['تاريخ', 'date'] },
   { key: 'payout', title: 'الصرف (شهري/سنوي)', required: true, match: ['صرف', 'payout'] },
   { key: 'tasfya', title: 'التصفية (6/12)', required: true, match: ['تصفيه', 'tasfya'] },
-  { key: 'paid', title: 'أقساط مدفوعة من الدورة الحالية', match: ['مدفوع', 'paid'] },
+  { key: 'paid', title: 'شهور مدفوعة من الدورة الحالية', match: ['مدفوع', 'paid'] },
   { key: 'depositNote', title: 'ملاحظة الإيداع', match: ['ملاحظهالايداع', 'ملاحظه', 'note'] },
 ];
 
@@ -83,7 +84,7 @@ export function parseImportDate(input) {
   function check(y, mo, d) { const iso = `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`; return isValidDate(iso) ? iso : null; }
 }
 
-/** Same normalisation as the server's investor phone field. */
+/** Optional phone: null when empty, undefined when it is not a phone number. */
 export function normalizePhone(p) {
   if (p == null || String(p).trim() === '') return null;
   const s = normalizeDigits(p).replace(/[\-()]/g, '');
@@ -93,22 +94,12 @@ export function normalizePhone(p) {
 const PAYOUT_WORDS = { monthly: ['شهري', 'شهريا', 'شهرى', 'monthly', 'm'], annual: ['سنوي', 'سنويا', 'سنوى', 'annual', 'yearly', 'y'] };
 
 /**
- * Validate and normalise one raw row. Returns { value, errors[] }; value is null when there are errors.
- * `today` is the server's business date (the phone passes the date the server gave it).
+ * Amounts, rate, dates and counts of one row. Returns { value, errors[] }; value is null when there are errors.
+ * `today` is the server's business date; `payoutDay` the common pay day of the settings.
  */
-export function normalizeImportRow(raw, today) {
+export function importTerms(raw, { today, payoutDay }) {
   const errors = [];
   const err = (field, code) => errors.push({ field, code });
-  const name = String(raw.name ?? '').trim();
-  if (name.length < 2 || name.length > 120) err('name', 'INVALID_NAME');
-  let phone = normalizePhone(raw.phone);
-  if (phone && /^1\d{9}$/.test(phone)) phone = '0' + phone; // Egyptian mobile stored as a number in Excel loses its leading 0
-  if (phone === undefined) err('phone', 'INVALID_PHONE');
-  const investorNotes = String(raw.investorNotes ?? '').trim() || null;
-  if (investorNotes && investorNotes.length > 2000) err('investorNotes', 'INVALID_NOTES');
-  const depositNote = String(raw.depositNote ?? '').trim() || null;
-  if (depositNote && depositNote.length > 500) err('depositNote', 'INVALID_NOTE');
-
   let principal = null;
   try { principal = parseMoney(cleanNumber(normalizeDigits(raw.amount ?? ''), 2)); if (principal <= 0n) throw new Error(); } catch { err('amount', 'INVALID_AMOUNT'); }
   let ratePpm = null;
@@ -130,44 +121,63 @@ export function normalizeImportRow(raw, today) {
   const paid = paidText === '' ? 0 : /^\d{1,2}$/.test(paidText) ? Number(paidText) : NaN;
   if (Number.isNaN(paid)) err('paid', 'INVALID_PAID_COUNT');
 
-  let installments = [], dueNow = [];
+  let dueNow = [];
   if (!errors.length) {
-    // the date must be the start of the cycle that is running today
+    const deposit = { principal, ratePpm, startDate, payout, tasfyaMonths };
+    // the date must belong to the cycle that is running today
     if (compareDates(startDate, today) > 0) err('startDate', 'IMPORT_DATE_IN_FUTURE');
-    else if (compareDates(addMonths(startDate, tasfyaMonths), today) <= 0) err('startDate', 'IMPORT_CYCLE_ALREADY_ENDED');
     else {
-      const deposit = { principal, ratePpm, startDate, payout, tasfyaMonths };
       try { validateDepositTerms(deposit); } catch (e) { err('amount', e.code); }
-      const cycle = buildCycle(deposit, null);
-      installments = cycleInstallments(cycle, deposit);
-      dueNow = installments.filter((i) => compareDates(i.dueDate, today) <= 0);
-      if (paid > dueNow.length) err('paid', 'PAID_MORE_THAN_DUE');
+      const [cycle] = buildCycles(deposit, { until: startDate });
+      if (compareDates(cycle.endDate, today) <= 0) err('startDate', 'IMPORT_CYCLE_ALREADY_ENDED');
+      dueNow = cycleInstallments(cycle, deposit, payoutDay).filter((i) => compareDates(i.dueDate, today) <= 0);
+      if (!errors.length && paid > dueNow.length) err('paid', 'PAID_MORE_THAN_DUE');
     }
   }
   if (errors.length) return { value: null, errors };
-  return {
-    errors,
-    value: {
-      rowNo: Number.isSafeInteger(raw.rowNo) ? raw.rowNo : null,
-      name, phone, investorNotes, principal, ratePpm, startDate, payout, tasfyaMonths, paid, depositNote,
-      paidInstallments: dueNow.slice(0, paid),
-      overdueInstallments: dueNow.slice(paid),
-    },
-  };
+  return { errors, value: { principal, ratePpm, startDate, payout, tasfyaMonths, paid, paidInstallments: dueNow.slice(0, paid), overdueInstallments: dueNow.slice(paid) } };
 }
 
+/** Phone side: names, phone and notes of one row (readable only on the phone) plus the terms above. */
+export function normalizeImportRow(raw, opts) {
+  const errors = [];
+  const err = (field, code) => errors.push({ field, code });
+  const name = String(raw.name ?? '').trim().replace(/\s+/g, ' ');
+  if (name.length < 2 || name.length > 120) err('name', 'INVALID_NAME');
+  let phone = normalizePhone(raw.phone);
+  if (phone && /^1\d{9}$/.test(phone)) phone = '0' + phone; // Egyptian mobile stored as a number in Excel loses its leading 0
+  if (phone === undefined) err('phone', 'INVALID_PHONE');
+  const investorNotes = String(raw.investorNotes ?? '').trim() || null;
+  if (investorNotes && investorNotes.length > 2000) err('investorNotes', 'INVALID_NOTES');
+  const depositNote = String(raw.depositNote ?? '').trim() || null;
+  if (depositNote && depositNote.length > 500) err('depositNote', 'INVALID_NOTE');
+  const terms = importTerms(raw, opts);
+  errors.push(...terms.errors);
+  if (errors.length) return { value: null, errors };
+  return { errors, value: { rowNo: Number.isSafeInteger(raw.rowNo) ? raw.rowNo : null, name, phone, investorNotes, depositNote, ...terms.value } };
+}
+
+/** Names compared ignoring extra spaces and the usual Arabic spelling variants. */
+export const nameKey = (s) => String(s ?? '').trim().toLowerCase().replace(/[ً-ْٰـ]/g, '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ');
+
 /**
- * Group valid rows into investors: by phone when there is one, otherwise by exact name.
- * Rows sharing a phone must carry the same name.
+ * Group valid rows into investors BY NAME (a phone number is optional and may be shared by several investors).
+ * `existing`: active investors [{id, name, phone}] as decrypted on this phone.
  */
-export function groupImportRows(values) {
+export function groupImportRows(values, existing = []) {
   const groups = new Map(); const errors = [];
   for (const v of values) {
-    const key = v.phone ? 'phone:' + v.phone : 'name:' + v.name.replace(/\s+/g, ' ');
+    const key = nameKey(v.name);
     const g = groups.get(key);
-    if (!g) groups.set(key, { key, name: v.name, phone: v.phone, investorNotes: v.investorNotes, rows: [v] });
-    else if (g.name.replace(/\s+/g, ' ') !== v.name.replace(/\s+/g, ' ')) errors.push({ rowNo: v.rowNo, field: 'name', code: 'SAME_PHONE_OTHER_NAME' });
-    else g.rows.push(v);
+    if (!g) {
+      const same = existing.filter((x) => nameKey(x.name) === key);
+      if (same.length > 1) { errors.push({ rowNo: v.rowNo, field: 'name', code: 'IMPORT_AMBIGUOUS_NAME' }); continue; }
+      groups.set(key, { name: v.name, phone: v.phone, investorNotes: v.investorNotes, existing: same[0] ?? null, rows: [v] });
+    } else {
+      if (v.phone && g.phone && v.phone !== g.phone) errors.push({ rowNo: v.rowNo, field: 'phone', code: 'SAME_NAME_OTHER_PHONE' });
+      g.phone ??= v.phone; g.investorNotes ??= v.investorNotes;
+      g.rows.push(v);
+    }
   }
   return { groups: [...groups.values()], errors };
 }
