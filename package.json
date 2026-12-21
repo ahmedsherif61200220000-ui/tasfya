@@ -4,12 +4,16 @@
   "private": true,
   "description": "إدارة رؤوس الأموال والأرباح والتصفية — PWA خاص لمسؤولَين",
   "type": "module",
-  "engines": { "node": ">=26.13.0 <27" },
+  "engines": {
+    "node": ">=26.13.0 <27"
+  },
   "scripts": {
     "start": "node server/index.js",
     "test": "node --test test/",
     "cli": "node server/cli.js"
   },
-  "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
+    "postgres": "4.3.0"
+  }
 }
