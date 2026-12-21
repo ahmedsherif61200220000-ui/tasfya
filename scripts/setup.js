@@ -107,10 +107,11 @@ const page = (nonce) => `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta ch
 <section class="card" id="s1"><h2>١. رمز الوصول من Supabase</h2>
 <p class="small">افتح <a href="https://supabase.com/dashboard/account/tokens" target="_blank" rel="noreferrer">صفحة رموز الوصول</a>، واضغط Generate new token، واختر أقصر مدة متاحة، ثم انسخه هنا. لا يُحفظ على الجهاز، وتقدر تمسحه من نفس الصفحة بعد ما نخلص.</p>
 <label for="token">رمز الوصول</label><input id="token" type="password" class="num" autocomplete="off"><p class="error" hidden></p><div class="actions"><button class="primary block" id="b1">متابعة</button></div></section>
-<section class="card" id="s2" hidden><h2>٢. المشروع</h2><p class="small">يُرفع الخادم إلى هذا المشروع. قد يستغرق دقيقة.</p><label for="ref">المشروع</label><select id="ref"></select><label class="check"><input type="checkbox" id="existing"> هذا بديل لمشروع ضاع، وعندي رمز الاسترداد القديم على الورقة</label><p class="error" hidden></p><div class="actions"><button class="primary block" id="b2">رفع الخادم</button></div></section>
-<section class="card" id="s3" hidden><h2>٣. رمز الاسترداد</h2><div id="fresh"><p><strong>اكتب هذا الرمز على ورقتين، واحفظ كل ورقة في مكان مختلف:</strong></p><p class="num code center" id="code"></p>
+<section class="card" id="s2" hidden><h2>٢. المشروع</h2><p class="small">يُرفع الخادم إلى هذا المشروع. قد يستغرق دقيقة.</p><label for="ref">المشروع</label><select id="ref"></select><p class="error" hidden></p><div class="actions"><button class="primary block" id="b2">رفع الخادم</button></div></section>
+<section class="card" id="s3" hidden><h2>٣. رمز الاسترداد</h2><div id="fresh"><p><strong>البرنامج عمل لك هذا الرمز. انقله بالقلم على ورقتين، واحفظ كل ورقة في مكان مختلف:</strong></p><p class="num code center" id="code"></p>
 <p class="small">يظهر هذه المرة فقط. به تُنشأ الحسابات، وتُفتح النسخ الاحتياطية، ويُستعاد الدخول لو ضاع الهاتف. لا تصوّره ولا ترسله لأحد.</p></div>
-<label for="typed">اكتبه من الورقة</label><textarea id="typed" class="num code" rows="2" autocomplete="off" spellcheck="false"></textarea><p class="error" hidden></p><div class="actions"><button class="primary block" id="b3">أكمل التركيب</button></div></section>
+<div id="old" hidden><p>اكتب رمز الاسترداد القديم من الورقة التي كتبتها عند أول تركيب. بدونه لا تُفتح النسخ الاحتياطية القديمة.</p></div>
+<label for="typed">اكتب الرمز هنا للتأكد من أنك نقلته صحيحاً</label><textarea id="typed" class="num code" rows="2" autocomplete="off" spellcheck="false"></textarea><p class="error" hidden></p><div class="actions"><button class="primary block" id="b3">أكمل التركيب</button></div><p class="small"><button type="button" class="ghost small" id="swap"></button></p></section>
 <section class="card good" id="s4" hidden><h2>✓ تم</h2><p id="donetext"></p><p>افتح هذا العنوان على الهاتف بعد دقيقتين أو ثلاث:</p><p class="num code center" id="app"></p><p class="small">يمكنك الآن غلق هذه الصفحة.</p></section>
 </main><script nonce="${nonce}">
 const $ = (i) => document.getElementById(i);
@@ -126,7 +127,18 @@ async function step(n, body, next) {
 }
 const done = (d) => { $('code').textContent = $('typed').value = ''; $('donetext').textContent = d.update ? 'تم تحديث الخادم. البيانات ورمز الاسترداد كما هي.' : 'الخادم يعمل، والنسخ الليلي جاهز، والتطبيق يُنشر الآن.'; $('app').textContent = d.app; $('s4').hidden = false; };
 $('b1').onclick = () => step(1, { token: $('token').value }, (d) => { $('token').value = ''; $('ref').replaceChildren(...d.projects.map((p) => new Option(p.name + ' (' + p.region + ')', p.ref))); $('s2').hidden = false; });
-$('b2').onclick = () => step(2, { ref: $('ref').value, existing: $('existing').checked }, (d) => { if (d.done) return done(d); $('fresh').hidden = !!d.existing; $('code').textContent = d.code ?? ''; $('s3').hidden = false; });
+$('b2').onclick = () => deploy(false);
+// Only for replacing a lost project: the code of the first installation is typed in instead of a new one.
+let old = false;
+function deploy(existing) {
+  step(2, { ref: $('ref').value, existing }, (d) => {
+    if (d.done) return done(d);
+    old = !!d.existing; $('fresh').hidden = old; $('old').hidden = !old; $('code').textContent = d.code ?? ''; $('typed').value = '';
+    $('swap').textContent = old ? 'ليس عندي رمز قديم، اعمل لي رمزاً جديداً' : 'حالة نادرة: أستبدل مشروعاً ضاع وعندي رمزه القديم';
+    $('s3').hidden = false;
+  });
+}
+$('swap').onclick = () => { const to = !old; $('s3').hidden = true; $('s2').hidden = false; deploy(to); };
 $('b3').onclick = () => step(3, { typed: $('typed').value }, done);
 </script></body></html>`;
 
