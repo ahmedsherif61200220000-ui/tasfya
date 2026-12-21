@@ -3,7 +3,7 @@
 import * as api from './api.js';
 import * as store from './store.js';
 import { pinProblem } from './setup.js';
-import { h, frag, money, rate, num, dateText, dateTimeText, toast, showError, dialog, confirmBox, askReason, amountInput, whatsappLink, plainMoney, field, chips, prefs, monthText, profitText } from './ui.js';
+import { h, frag, money, rate, num, dateText, dateTimeText, toast, showError, dialog, confirmBox, askReason, amountInput, whatsappLink, plainMoney, field, chips, prefs, monthText, profitText, digitsInput, totpInput } from './ui.js';
 import { KIND, PAYOUT, CYCLE_STATE, DEPOSIT_STATUS, INST_STATUS, AUDIT_ACTION, ENTITY, errorText, noteText } from './texts.js';
 import { parseRate, monthlyProfit, formatMoney, normalizeDigits } from '../shared/money.js';
 import { addMonths } from '../shared/dates.js';
@@ -752,8 +752,8 @@ function displaySettings(x, refresh) {
     isAdmin() ? h('button', { class: 'small primary', onclick: save }, 'حفظ') : null);
 }
 async function changePinDialog() {
-  const p1 = h('input', { class: 'pin', inputmode: 'numeric', type: 'password', maxlength: 12, autocomplete: 'off' });
-  const p2 = h('input', { class: 'pin', inputmode: 'numeric', type: 'password', maxlength: 12, autocomplete: 'off' });
+  const p1 = digitsInput(12, { type: 'password' });
+  const p2 = digitsInput(12, { type: 'password' });
   const err = h('p', { class: 'error', hidden: true });
   await dialog('تغيير رمز PIN', h('div', {}, field('الرمز الجديد', p1, '٦ أرقام على الأقل'), field('تأكيد الرمز', p2), err), [
     { label: 'رجوع', value: null },
@@ -763,11 +763,12 @@ async function changePinDialog() {
     } }]);
 }
 async function changePasswordDialog() {
-  const cur = h('input', { type: 'password', autocomplete: 'current-password' }); const nw = h('input', { type: 'password', autocomplete: 'new-password' }); const code = h('input', { class: 'pin', inputmode: 'numeric', maxlength: 6, autocomplete: 'one-time-code' });
+  const cur = h('input', { type: 'password', autocomplete: 'current-password' }); const nw = h('input', { type: 'password', autocomplete: 'new-password' }); const code = totpInput();
   const err = h('p', { class: 'error', hidden: true });
   await dialog('تغيير كلمة المرور', h('div', {}, field('كلمة المرور الحالية', cur), field('كلمة المرور الجديدة', nw, '١٠ أحرف على الأقل'), field('رمز التحقق من تطبيق المصادقة', code), err), [
     { label: 'رجوع', value: null },
     { label: 'تغيير', class: 'primary', validate: async () => {
+      if (code.value.length !== 6) { err.textContent = errorText('TOTP_LENGTH'); err.hidden = false; return false; }
       try { await api.post('/api/auth/password', { currentPassword: cur.value, newPassword: nw.value, totp: code.value }); toast('تم التغيير. أُلغيت الجلسات الأخرى.'); return true; }
       catch (e) { err.textContent = errorText(e.code); err.hidden = false; return false; }
     } }]);

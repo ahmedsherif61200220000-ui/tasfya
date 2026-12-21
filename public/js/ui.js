@@ -1,6 +1,7 @@
 // Tiny DOM helpers. Text is always inserted as text nodes (never innerHTML), so data cannot inject markup.
 import { formatMoney, parseMoney, formatRate } from '../shared/money.js';
 import { errorText } from './texts.js';
+import { onlyDigits } from '../shared/codes.js';
 
 export const prefs = { currency: 'ج.م', digits: 'latn', companyName: '' };
 
@@ -106,6 +107,9 @@ export function whatsappLink(phone, text) {
 }
 export const plainMoney = (p) => `${formatMoney(BigInt(p), { digits: prefs.digits })} ${prefs.currency}`;
 
+/** A field for digits only. No maxlength: it would cut a pasted "123 456" to five digits before the space is removed. */
+export const digitsInput = (max, attrs) => h('input', { class: 'pin', inputmode: 'numeric', autocomplete: 'off', ...attrs, oninput: (e) => { const v = onlyDigits(e.target.value, max); if (v !== e.target.value) e.target.value = v; } });
+export const totpInput = () => digitsInput(6, { autocomplete: 'one-time-code' });
 export function field(labelText, control, hint) {
   return h('div', {}, h('label', {}, labelText, hint ? h('span', { class: 'hint' }, ' — ', hint) : null), control);
 }

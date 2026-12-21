@@ -3,9 +3,9 @@
 import * as api from './api.js';
 import * as store from './store.js';
 import * as vault from './vault.js';
-import { h, toast, field } from './ui.js';
-import { errorText } from './texts.js';
-import { secretToCode, codeToSecret, SECRET_BYTES } from '../shared/codes.js';
+import { h, toast, field, digitsInput, totpInput } from './ui.js';
+import { errorText, codeText } from './texts.js';
+import { secretToCode, codeToSecret, codeProblem, cleanCode, SECRET_BYTES } from '../shared/codes.js';
 
 let show, finish; // given by app.js
 export function init(o) { show = o.show; finish = o.finish; }
@@ -25,16 +25,23 @@ function form(fields, label, onsubmit) {
   } }, fields, err, h('div', { class: 'actions' }, btn));
 }
 const problem = (text) => Object.assign(new Error(text), { text });
+/** The typed paper code, or an explanation of what is wrong with it; a slip is found here, before the server counts it. */
+async function typedCode(box, kind) {
+  const p = await codeProblem(box.value, kind);
+  if (p) throw problem(codeText(p, kind));
+  return cleanCode(box.value);
+}
 
 // ---------------------------------------------------------------- login
 export function loginScreen() {
   store.lock(); vault.lock(); api.setToken(null);
   const user = ltr({ autocomplete: 'username' });
   const pass = h('input', { type: 'password', autocomplete: 'current-password' });
-  const code = h('input', { class: 'pin', inputmode: 'numeric', maxlength: 6, autocomplete: 'one-time-code' });
+  const code = totpInput();
   const device = h('input', { value: localStorage.getItem('device-label') ?? '', placeholder: 'مثال: هاتف أحمد', maxlength: 60 });
   show(h('h1', { class: 'center' }, TITLE), h('div', { class: 'card' }, form(
     [field('اسم المستخدم', user), field('كلمة المرور', pass), field('رمز التحقق', code, 'من تطبيق المصادقة'), field('اسم هذا الجهاز', device)], 'دخول', async () => {
+      if (code.value.length !== 6) throw problem(errorText('TOTP_LENGTH')); // not sent: it would count as a wrong attempt
       localStorage.setItem('device-label', device.value);
       const r = await api.login({ username: user.value.trim(), password: pass.value, totp: code.value.trim(), deviceLabel: device.value || 'هاتف' });
       pass.value = '';
@@ -58,7 +65,7 @@ function accountScreen(mode) {
       form([field('رمز الاسترداد', code, 'من الورقة'), field('اسم المستخدم', user, 'حروف إنجليزية صغيرة أو أرقام'), create ? field('الاسم الظاهر', name) : null,
         field('كلمة مرور جديدة', p1, '١٠ أحرف على الأقل'), field('تأكيد كلمة المرور', p2)], create ? 'إنشاء الحساب' : 'إعادة الضبط', async () => {
         if (p1.value !== p2.value) throw problem('كلمتا المرور غير متطابقتين.');
-        const r = await api.post('/api/auth/setup', { mode, recoveryCode: code.value, username: user.value, displayName: name.value, role: 'admin', password: p1.value });
+        const r = await api.post('/api/auth/setup', { mode, recoveryCode: await typedCode(code, 'recovery'), username: user.value, displayName: name.value, role: 'admin', password: p1.value });
         code.value = p1.value = p2.value = '';
         totpScreen(r);
       })),
@@ -86,7 +93,7 @@ function restoreScreen() {
       if (!f) throw problem('اختر الملف أولاً.');
       const bytes = new Uint8Array(await f.arrayBuffer());
       let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      const r = await api.post('/api/restore', { recoveryCode: code.value, backup: btoa(s) });
+      const r = await api.post('/api/restore', { recoveryCode: await typedCode(code, 'recovery'), backup: btoa(s) });
       toast(`تم الاسترجاع والتحقق (${r.rows} سجل). سجّل الدخول.`, 7000); loginScreen();
     })), link('رجوع', () => accountScreen('create')));
 }
@@ -100,7 +107,7 @@ async function namesScreen(session) {
     return show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
       h('p', { class: 'small' }, 'أسماء المستثمرين وأرقامهم مشفّرة، ولا يقرأها إلا هاتف عليه هذا الرمز. يُكتب مرة واحدة على كل هاتف.'),
       form([field('رمز الأسماء', code, 'من الورقة')], 'متابعة', async () => {
-        let secret; try { secret = await codeToSecret(code.value, 'names'); } catch { throw problem(errorText('NAMES_CODE_WRONG')); }
+        const secret = await codeToSecret(await typedCode(code, 'names'), 'names');
         if (!await vault.checkSecret(secret, settings.namesCheck)) throw problem(errorText('NAMES_CODE_WRONG'));
         code.value = ''; await next(secret);
       })));
@@ -110,6 +117,7 @@ async function namesScreen(session) {
   const secret = crypto.getRandomValues(new Uint8Array(SECRET_BYTES));
   const text = await secretToCode(secret, 'names');
   const again = codeBox('اكتب الرمز للتأكيد');
+  again.onpaste = (e) => { e.preventDefault(); toast('اكتبه بيدك من الورقة، حتى نتأكد أنه مكتوب صحيحاً.', 5000); };
   show(h('h1', { class: 'center' }, 'رمز الأسماء'), h('div', { class: 'card' },
     h('p', {}, h('strong', {}, 'اكتب هذا الرمز على ورقتين، واحدة مع كل مسؤول:')),
     h('p', { class: 'num code center' }, text),
@@ -132,8 +140,8 @@ export function pinProblem(a, b) {
   return a === b ? null : 'الرمزان غير متطابقين.';
 }
 function pinScreen(session) {
-  const p1 = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off' });
-  const p2 = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off' });
+  const p1 = digitsInput(12, { type: 'password' });
+  const p2 = digitsInput(12, { type: 'password' });
   show(h('h1', { class: 'center' }, 'اختر رمز PIN'), h('div', { class: 'card' },
     h('p', { class: 'small' }, 'يُطلب هذا الرمز كلما فتحت التطبيق. بدونه لا يمكن لأي شخص يأخذ الهاتف استخدام الحساب. لا تستخدم تاريخ ميلاد.'),
     form([field('الرمز', p1), field('تأكيد الرمز', p2)], 'متابعة', async () => {
@@ -144,7 +152,7 @@ function pinScreen(session) {
 }
 export function lockScreen() {
   store.lock(); vault.lock(); api.setToken(null);
-  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', maxlength: 12, autocomplete: 'off', 'aria-label': 'رمز PIN' });
+  const pin = digitsInput(12, { type: 'password', 'aria-label': 'رمز PIN' });
   show(h('h1', { class: 'center' }, '🔒 أدخل رمز PIN'), h('div', { class: 'card' }, form([pin], 'فتح', async () => {
     const typed = pin.value; pin.value = '';
     let s; try { s = await store.unlock(typed); } catch (ex) {

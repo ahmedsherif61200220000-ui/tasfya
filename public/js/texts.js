@@ -1,6 +1,7 @@
 // All user-facing texts and error messages, in Arabic.
 export const ERRORS = {
   INVALID_CREDENTIALS: 'اسم المستخدم أو كلمة المرور أو رمز التحقق غير صحيح.',
+  TOTP_LENGTH: 'رمز التحقق ٦ أرقام. انسخه أو اكتبه كاملاً من تطبيق المصادقة. (لم تُحسب محاولة)',
   TOO_MANY_ATTEMPTS: 'محاولات خاطئة كثيرة. انتظر ١٥ دقيقة ثم حاول مرة أخرى.',
   SETTLEMENT_MOVEMENTS_EXIST: 'تم صرف أو استلام مبالغ من فرق هذه التصفية. ألغِ هذه الحركات أولاً من سجل الحركات (مع ذكر السبب)، ثم صحّح التصفية.',
   DATE_BEFORE_CYCLE: 'التاريخ قبل بداية هذه الدورة.',
@@ -17,7 +18,7 @@ export const ERRORS = {
   NAMES_KEY_MISSING: 'رمز الأسماء غير موجود على هذا الهاتف. سجّل الخروج ثم ادخل من جديد.',
   NAMES_KEY_EXISTS: 'تم اختيار رمز الأسماء من هاتف آخر. اكتب الرمز المكتوب على الورقة.',
   NAMES_CODE_WRONG: 'رمز الأسماء غير صحيح. راجعه من الورقة حرفاً حرفاً.',
-  RECOVERY_CODE_WRONG: 'رمز الاسترداد غير صحيح. راجعه من الورقة حرفاً حرفاً.',
+  RECOVERY_CODE_WRONG: 'الرمز مكتوب بشكل سليم، لكنه ليس رمز التركيب الحالي. استخدم ورقة آخر تركيب.',
   INVALID_USERNAME: 'اسم المستخدم: من ٣ إلى ٣٢ حرفاً إنجليزياً صغيراً أو أرقاماً.',
   USER_EXISTS: 'اسم المستخدم مستعمل بالفعل.',
   USER_NOT_FOUND: 'لا يوجد حساب بهذا الاسم.',
@@ -111,6 +112,12 @@ export const ERRORS = {
   APPEND_ONLY: 'لا يمكن تعديل السجلات المحاسبية.',
   INVALID_SETTING: 'قيمة غير صحيحة.',
 };
+/** A paper code that cannot be right, whatever the server says. kind: the code that was asked for. */
+export const codeText = (p, kind) => ({
+  CODE_LENGTH: `الرمز ٣٦ حرفاً ورقماً (٩ مجموعات، في كل مجموعة ٤)، والمكتوب ${p.typed}. راجع الورقة.`,
+  CODE_TYPO: 'في الرمز حرف مكتوب خطأ. راجعه من الورقة حرفاً حرفاً. (لم تُحسب محاولة)',
+  CODE_OTHER: kind === 'recovery' ? 'هذا رمز الأسماء. المطلوب هنا رمز الاسترداد.' : 'هذا رمز الاسترداد. المطلوب هنا رمز الأسماء.',
+})[p.code];
 export const errorText = (code) => ERRORS[code] ?? `حدث خطأ (${code}).`;
 
 export const KIND = {

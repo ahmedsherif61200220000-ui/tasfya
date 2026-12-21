@@ -24,9 +24,22 @@ export async function secretToCode(bytes, kind) {
   if (bytes.length !== SECRET_BYTES) throw new Error('CODE_INVALID');
   return (base32Encode(bytes) + await checksum(bytes, kind)).match(/.{4}/g).join('-');
 }
-export async function codeToSecret(code, kind) {
+const latinDigits = (s) => String(s ?? '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+/** Only the digits of what was typed or pasted: authenticator apps copy their code as "123 456". */
+export const onlyDigits = (s, max) => latinDigits(s).replace(/\D/g, '').slice(0, max);
+/** What was typed, without spaces and dashes. Arabic digits are accepted. */
+export const cleanCode = (code) => latinDigits(code).toUpperCase()
   // 0, 1 and 8 do not exist in the alphabet: they can only be a misread O, I/L or B
-  const clean = String(code ?? '').toUpperCase().replace(/0/g, 'O').replace(/1/g, 'I').replace(/8/g, 'B').replace(/[^A-Z2-7]/g, '');
+  .replace(/0/g, 'O').replace(/1/g, 'I').replace(/8/g, 'B').replace(/[^A-Z2-7]/g, '');
+/** Checked on the phone before anything is sent, so that a slip of the pen does not use up one of the few attempts. */
+export async function codeProblem(code, kind) {
+  const clean = cleanCode(code), ok = (k) => codeToSecret(clean, k).then(() => true, () => false);
+  if (clean.length !== 36) return { code: 'CODE_LENGTH', typed: clean.length };
+  if (await ok(kind)) return null;
+  return { code: await ok(kind === 'names' ? 'recovery' : 'names') ? 'CODE_OTHER' : 'CODE_TYPO' };
+}
+export async function codeToSecret(code, kind) {
+  const clean = cleanCode(code);
   if (clean.length !== 36) throw new Error('CODE_INVALID');
   const bytes = base32Decode(clean.slice(0, 32));
   if (await checksum(bytes, kind) !== clean.slice(32)) throw new Error('CODE_INVALID');

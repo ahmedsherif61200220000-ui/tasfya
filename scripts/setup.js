@@ -34,7 +34,7 @@ const runGh = (args, input) => new Promise((resolve, reject) => {
 });
 class Problem extends Error {} // a message meant for the owner
 
-export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com', functionsUrl = (ref) => `https://${ref}.supabase.co/functions/v1`, wait = 3000 } = {}) {
+export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com', functionsUrl = (ref) => `https://${ref}.supabase.co/functions/v1`, wait = 3000, log = () => {} } = {}) {
   const s = { token: null, ref: null, master: null, update: false, code: null, deployed: false };
   const call = async (method, url, body) => {
     const form = body instanceof FormData;
@@ -45,6 +45,29 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
     return r.status === 204 ? null : r.json().catch(() => null);
   };
   const github = async (args, input) => { try { return await gh(args, input); } catch (e) { throw new Problem('GitHub: ' + e.message); } };
+  /** How many accounts exist (null: cannot tell). Only a count is read. */
+  const accounts = async () => {
+    const run = async (query) => {
+      const n = (await call('POST', `/v1/projects/${s.ref}/database/query`, { query, read_only: true }))?.[0]?.n;
+      if (!Number.isInteger(n)) throw new Problem('لم نتمكن من معرفة عدد الحسابات. حاول مرة أخرى.'); // never guess "none"
+      return n;
+    };
+    const n = await run("select count(*)::int as n from pg_tables where schemaname = 'tasfya' and tablename = 'users'") ? await run('select count(*)::int as n from tasfya.users') : 0;
+    log(`accounts: ${n}`);
+    return n;
+  };
+  /** The function uses the new secret once it accepts the new code (asking for an account that does not exist). */
+  const accepts = async (recoveryCode) => {
+    let last = '';
+    for (let i = 0; i < 20; i++) {
+      try {
+        const r = await fetch(functionsUrl(s.ref) + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json', origin: new URL(CONFIG.app).origin }, body: JSON.stringify({ mode: 'reset', recoveryCode, username: 'set-up-check', password: '-' }) });
+        last = `${r.status} ${(await r.text()).slice(0, 120)}`; if (last.includes('USER_NOT_FOUND')) return;
+      } catch (e) { last = e.message; }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    throw new Problem('تم الحفظ لكن الخادم لم يقبل الرمز الجديد بعد. اضغط "أكمل التركيب" مرة أخرى بعد دقيقة. ' + last);
+  };
   const answers = async () => { // the server is ready when it refuses an unknown session, which needs the database
     let last = '';
     for (let i = 0; i < 20; i++) {
@@ -61,7 +84,7 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       const projects = await call('GET', '/v1/projects');
       return { projects: projects.map((p) => ({ ref: p.ref ?? p.id, name: p.name, region: p.region, status: p.status })) };
     },
-    async deploy({ ref, existing }) {
+    async deploy({ ref, existing, renew }) {
       if (!/^[a-z0-9]{10,40}$/.test(ref ?? '')) throw new Problem('اختر المشروع أولاً.');
       const p = (await call('GET', '/v1/projects')).find((x) => (x.ref ?? x.id) === ref);
       if (!p) throw new Problem('المشروع غير موجود.');
@@ -74,6 +97,10 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       for (const f of functionFiles()) form.append('file', new Blob([fs.readFileSync(path.join(root, f))]), f);
       await call('POST', `/v1/projects/${ref}/functions/deploy?slug=api`, form);
       s.deployed = true;
+      if (s.update && renew === true) { // the paper was lost before the first account: nothing depends on the old code yet
+        if (await accounts()) throw new Problem('توجد حسابات على هذا المشروع، فلا يمكن تغيير رمز الاسترداد. استخدم الرمز المكتوب على الورقة.');
+        s.update = false;
+      } else if (s.update && !(await accounts())) return { noAccounts: true };
       if (s.update) { await answers(); await publish(); return { done: true, update: true, app: CONFIG.app }; }
       // a replacement for a lost project: the old paper code must stay in use, or the old backups could not be opened
       if ((s.existing = existing === true)) return { existing: true };
@@ -90,6 +117,7 @@ export function createSetup({ gh = runGh, supabase = 'https://api.supabase.com',
       await github(['variable', 'set', 'API_URL', '--repo', CONFIG.repo, '--body', api]);
       await call('POST', `/v1/projects/${s.ref}/secrets`, [{ name: 'TASFYA_MASTER', value: s.master.toString('hex') }, { name: 'TASFYA_ORIGIN', value: new URL(CONFIG.app).origin }]);
       await answers();
+      await accepts(await secretToCode(new Uint8Array(s.master), 'recovery'));
       await publish();
       s.master = s.code = s.token = null;
       return { done: true, app: CONFIG.app };
@@ -112,6 +140,7 @@ const page = (nonce) => `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta ch
 <p class="small">يظهر هذه المرة فقط. به تُنشأ الحسابات، وتُفتح النسخ الاحتياطية، ويُستعاد الدخول لو ضاع الهاتف. لا تصوّره ولا ترسله لأحد.</p></div>
 <div id="old" hidden><p>اكتب رمز الاسترداد القديم من الورقة التي كتبتها عند أول تركيب. بدونه لا تُفتح النسخ الاحتياطية القديمة.</p></div>
 <label for="typed">اكتب الرمز هنا للتأكد من أنك نقلته صحيحاً</label><textarea id="typed" class="num code" rows="2" autocomplete="off" spellcheck="false"></textarea><p class="error" hidden></p><div class="actions"><button class="primary block" id="b3">أكمل التركيب</button></div><p class="small"><button type="button" class="ghost small" id="swap"></button></p></section>
+<section class="card" id="s5" hidden><h2>البرنامج مركّب، ولا توجد حسابات بعد</h2><p>لو رمز الاسترداد مكتوب عندك على الورقة: لا تضغط شيئاً هنا، وأنشئ حسابك من التطبيق.</p><p>لو ضاع الرمز أو لا يعمل، نعمل رمزاً جديداً بدلاً منه:</p><div class="actions"><button class="primary block" id="again">اعمل لي رمزاً جديداً</button></div></section>
 <section class="card good" id="s4" hidden><h2>✓ تم</h2><p id="donetext"></p><p>افتح هذا العنوان على الهاتف بعد دقيقتين أو ثلاث:</p><p class="num code center" id="app"></p><p class="small">يمكنك الآن غلق هذه الصفحة.</p></section>
 </main><script nonce="${nonce}">
 const $ = (i) => document.getElementById(i);
@@ -130,15 +159,18 @@ $('b1').onclick = () => step(1, { token: $('token').value }, (d) => { $('token')
 $('b2').onclick = () => deploy(false);
 // Only for replacing a lost project: the code of the first installation is typed in instead of a new one.
 let old = false;
-function deploy(existing) {
-  step(2, { ref: $('ref').value, existing }, (d) => {
+function deploy(existing, renew) {
+  step(2, { ref: $('ref').value, existing, renew }, (d) => {
     if (d.done) return done(d);
+    if (d.noAccounts) { $('s5').hidden = false; return; }
     old = !!d.existing; $('fresh').hidden = old; $('old').hidden = !old; $('code').textContent = d.code ?? ''; $('typed').value = '';
     $('swap').textContent = old ? 'ليس عندي رمز قديم، اعمل لي رمزاً جديداً' : 'حالة نادرة: أستبدل مشروعاً ضاع وعندي رمزه القديم';
     $('s3').hidden = false;
   });
 }
 $('swap').onclick = () => { const to = !old; $('s3').hidden = true; $('s2').hidden = false; deploy(to); };
+$('again').onclick = () => { $('s5').hidden = true; $('s2').hidden = false; deploy(false, true); };
+$('typed').onpaste = (e) => { e.preventDefault(); const err = $('s3').querySelector('.error'); err.textContent = 'اكتبه بيدك من الورقة، حتى نتأكد أنه مكتوب صحيحاً.'; err.hidden = false; };
 $('b3').onclick = () => step(3, { typed: $('typed').value }, done);
 </script></body></html>`;
 
@@ -157,7 +189,7 @@ export function serve(setup, { port = 0, log = () => {} } = {}) {
       let body = ''; for await (const c of req) { body += c; if (body.length > 4096) throw new Problem('طلب كبير.'); }
       log(name + ': started');
       const result = await setup[name](JSON.parse(body));
-      log(name + ': ok' + (result.done ? ', finished' : '')); // never the result itself: it can hold the code
+      log(name + ': ok' + (result.done ? ', finished' : result.noAccounts ? ', no accounts yet' : '')); // never the result itself: it can hold the code
       reply(200, 'application/json', JSON.stringify(result));
     } catch (e) {
       const error = e instanceof Problem ? e.message : 'خطأ غير متوقع: ' + String(e.message).slice(0, 120);
@@ -168,7 +200,8 @@ export function serve(setup, { port = 0, log = () => {} } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { server, url } = await serve(createSetup(), { log: (t) => console.log(new Date().toISOString().slice(11, 19), t) });
+  const log = (t) => console.log(new Date().toISOString().slice(11, 19), t);
+  const { server, url } = await serve(createSetup({ log }), { log });
   console.log('The set-up page opens in your browser. Keep this window open until it says it is finished (Ctrl+C to stop).');
   spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
   console.log('If it does not open, copy this address into your browser:\n' + url);

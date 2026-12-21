@@ -9,6 +9,7 @@ import { createSetup, serve, functionFiles } from '../scripts/setup.js';
 import { codeToSecret } from '../shared/codes.js';
 import { deriveKeys } from '../server/crypto.js';
 import { bridgeUrl } from './pg-bridge.js';
+import postgres from 'postgres';
 
 const listen = (fn) => new Promise((r) => { const s = http.createServer(fn).listen(0, '127.0.0.1', () => { s.unref(); r(`http://127.0.0.1:${s.address().port}`); }); });
 const bodyOf = async (req) => { const c = []; for await (const x of req) c.push(x); return Buffer.concat(c); };
@@ -28,7 +29,8 @@ test('the uploaded function contains every file it imports, and nothing else fro
 });
 
 test('first set-up, then an update: the code must come back from the paper, secrets go only where they belong', async () => {
-  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = [], printed = []; let uploaded = null, status = 'INACTIVE';
+  const env = { SUPABASE_DB_URL: await bridgeUrl() }, gh = [], secrets = [], printed = []; let uploaded = null, queryAnswer = null, status = 'INACTIVE';
+  const sql = postgres(env.SUPABASE_DB_URL, { max: 1, prepare: false, idle_timeout: 1 });
   globalThis.Deno = { env: { get: (n) => env[n] }, serve() {} };
   const { handler } = await import('../server/edge.js');
   const fnUrl = await listen(async (req, res) => {
@@ -42,6 +44,10 @@ test('first set-up, then an update: the code must come back from the paper, secr
     if (req.url === '/v1/projects') return send(200, [{ id: REF, name: 'tasfya', region: 'eu-central-1', status }]);
     if (req.url === `/v1/projects/${REF}/secrets` && req.method === 'GET') return send(200, secrets.map((x) => ({ name: x.name, value: 'digest' })));
     if (req.url === `/v1/projects/${REF}/secrets`) { for (const x of JSON.parse(body)) { secrets.push(x); env[x.name] = x.value; } return send(201, null); }
+    if (req.url === `/v1/projects/${REF}/database/query`) {
+      const { query, read_only: ro } = JSON.parse(body); assert.equal(ro, true);
+      return send(201, queryAnswer ?? await sql.unsafe(query));
+    }
     if (req.url === `/v1/projects/${REF}/functions/deploy?slug=api`) {
       const form = await new Response(body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
       uploaded = { meta: JSON.parse(form.get('metadata')), files: form.getAll('file').map((f) => f.name) }; return send(201, {});
@@ -66,7 +72,7 @@ test('first set-up, then an update: the code must come back from the paper, secr
   assert.match((await post('deploy', { ref: REF })).data.error, /Resume project/);
   status = 'COMING_UP'; assert.match((await post('deploy', { ref: REF })).data.error, /COMING_UP/);
   assert.equal(uploaded, null); status = 'ACTIVE_HEALTHY';
-  const { code } = (await post('deploy', { ref: REF })).data;
+  let { code } = (await post('deploy', { ref: REF })).data;
   assert.deepEqual(uploaded.meta, { name: 'api', entrypoint_path: 'server/edge.js', import_map_path: 'server/deno.json', verify_jwt: false });
   assert.deepEqual(uploaded.files.sort(), functionFiles().sort());
   assert.equal((await fetch(fnUrl + '/api/me')).status, 503, 'without its secret the function refuses everything');
@@ -77,6 +83,18 @@ test('first set-up, then an update: the code must come back from the paper, secr
   const done = await post('install', { typed: code.toLowerCase().replaceAll('-', ' ') });
   assert.equal(done.status, 200, done.text);
   assert.equal(done.data.app, ORIGIN + '/tasfya/');
+
+  // the paper is lost before the first account exists: a new code replaces the old one, which stops working
+  const tryCode = async (recoveryCode) => (await (await fetch(fnUrl + '/api/auth/setup', { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIGIN }, body: JSON.stringify({ mode: 'reset', recoveryCode, username: 'nobody', password: 'x' }) })).json()).error;
+  const lost = code; assert.equal(await tryCode(lost), 'USER_NOT_FOUND', 'right code, no such account');
+  assert.equal((await post('connect', { token: TOKEN })).status, 200);
+  for (const odd of [[], {}, [{ n: '0' }]]) { queryAnswer = odd; assert.equal((await post('deploy', { ref: REF, renew: true })).status, 400, 'an unclear answer is never read as "no accounts"'); }
+  queryAnswer = null;
+  assert.deepEqual((await post('deploy', { ref: REF })).data, { noAccounts: true });
+  code = (await post('deploy', { ref: REF, renew: true })).data.code; assert.notEqual(code, lost);
+  assert.equal((await post('install', { typed: code })).status, 200);
+  assert.deepEqual([await tryCode(lost), await tryCode(code)], ['RECOVERY_CODE_WRONG', 'USER_NOT_FOUND']);
+  secrets.splice(0, 2); gh.splice(0, gh.findLastIndex(([a]) => a.startsWith('secret')));
 
   const master = Buffer.from(await codeToSecret(code, 'recovery'));
   assert.deepEqual(secrets, [{ name: 'TASFYA_MASTER', value: master.toString('hex') }, { name: 'TASFYA_ORIGIN', value: ORIGIN }]);
@@ -100,6 +118,7 @@ test('first set-up, then an update: the code must come back from the paper, secr
   // later: the same page only updates the code, and never creates or shows a code again
   const again = createSetup(options); await again.connect({ token: TOKEN });
   assert.deepEqual(await again.deploy({ ref: REF }), { done: true, update: true, app: ORIGIN + '/tasfya/' });
+  await assert.rejects(again.deploy({ ref: REF, renew: true }), /توجد حسابات/, 'with accounts the code cannot be replaced');
   assert.equal(secrets.length, 2);
 
   // a lost project: a new one takes the old paper code, so the old backups still open there
